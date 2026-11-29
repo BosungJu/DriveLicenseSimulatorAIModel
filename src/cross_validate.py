@@ -77,7 +77,8 @@ def validate_source_records(records):
 def judged_label_masks(data_path, schema, data_bytes):
     """Per-record 0/1 list of the labels the scorer judges, with the same label mask training applies."""
     records = load_records(data_path, schema["feature_names"], schema["label_names"],
-                           sample_rate_hz=schema["sample_rate_hz"], data_bytes=data_bytes)
+                           sample_rate_hz=schema["sample_rate_hz"], data_bytes=data_bytes,
+                           schema_version=schema["schema_version"])
     attach_label_masks(records, schema)
     return [[int(value) for value in record["label_mask"].tolist()] for record in records]
 

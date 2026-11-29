@@ -32,6 +32,12 @@ AUGMENTATION_SEED_OFFSET = 1_000_003
 MIN_AUGMENTATION_APPLY_RATE = 0.1
 # Probability at or above which a label is flagged when no tuned threshold exists.
 DEFAULT_LABEL_THRESHOLD = 0.5
+# Range a val-tuned threshold may take. A cut near 0 flags sections the model itself calls negative, and a cut near 1
+# flags almost nothing; with a few val sessions either one fits those sessions rather than new data.
+MIN_TUNED_LABEL_THRESHOLD = 0.1
+MAX_TUNED_LABEL_THRESHOLD = 0.9
+# Judged val positives a label needs before its threshold is tuned; fewer positives decide the cut by one or two samples.
+MIN_TUNED_POSITIVE_COUNT = 3
 # Batches between running train BCE lines inside an epoch; 0 logs only the per-epoch summary.
 DEFAULT_LOG_EVERY_BATCHES = 20
 # Train batches built ahead on a background thread while the device trains on the current one.
@@ -49,6 +55,9 @@ MAX_BLOCK_GROWTH = 1e6
 MAX_NOISE_BLOCK_LENGTH = 256
 # label_sections value of a label the scorer judges in every section (course-wide rules such as the speed limit).
 ALL_SECTIONS = "all"
+# Data contracts: v1 records are route point sections, v2 records are scoring tasks (session_predict.py). Both share
+# the record layout, so a v2 schema names its task_* one-hot features as section_features.
+SUPPORTED_SCHEMA_VERSIONS = (1, 2)
 # Section features are 0/1 flags; a section is of that kind when the flag is on in any frame.
 SECTION_ACTIVE_THRESHOLD = 0.5
 
@@ -246,7 +255,8 @@ def augment_features(features, feature_names, config, generator, stats=None):
     return augmented
 
 
-def load_records(path, feature_names, label_names, labeled=True, sample_rate_hz=50.0, data_bytes=None):
+def load_records(path, feature_names, label_names, labeled=True, sample_rate_hz=50.0, data_bytes=None,
+                 schema_version=1):
     records = []
     run_splits = {}
     driver_splits = {}
@@ -259,7 +269,7 @@ def load_records(path, feature_names, label_names, labeled=True, sample_rate_hz=
         record = json.loads(line)
         if not isinstance(record, dict):
             raise ValueError(f"Line {line_number}: expected a JSON object")
-        if type(record.get("schema_version")) is not int or record["schema_version"] != 1 or type(record.get("sample_rate_hz")) not in (int, float) or record["sample_rate_hz"] != sample_rate_hz:
+        if type(record.get("schema_version")) is not int or record["schema_version"] != schema_version or type(record.get("sample_rate_hz")) not in (int, float) or record["sample_rate_hz"] != sample_rate_hz:
             raise ValueError(f"Line {line_number}: schema version/sample rate mismatch")
         if not isinstance(record.get("run_id"), str) or not record["run_id"].strip():
             raise ValueError(f"Line {line_number}: nonempty anonymous run_id required")
@@ -511,36 +521,64 @@ def evaluate_with_probabilities(model, records, mean, scale, batch_size, section
     return metrics, probabilities
 
 
+def to_dtype_value(value, dtype):
+    """value rounded to dtype, as a Python float that compares with a tensor of dtype without further rounding."""
+    return torch.tensor(value, dtype=dtype).item()
+
+
+def flagged_f1(label_probabilities, label_actual, threshold):
+    """F1 of flagging the sections at or above threshold; the caller guarantees at least one positive."""
+    flagged = label_probabilities >= threshold
+    true_positive = (flagged & label_actual).sum().item()
+    false_positive = (flagged & ~label_actual).sum().item()
+    false_negative = (~flagged & label_actual).sum().item()
+    return 2 * true_positive / (2 * true_positive + false_positive + false_negative)
+
+
 def select_label_thresholds(probabilities, actual, judged):
     """Per label, the probability threshold with the best F1 on the given (val) sections.
 
     The cut is placed halfway between the lowest flagged probability and the next lower one, so it does not sit on a
-    val sample. A label without both a judged positive and a judged negative keeps DEFAULT_LABEL_THRESHOLD. Ties keep
-    the higher threshold, which flags fewer sections.
+    val sample, and is kept within [MIN_TUNED_LABEL_THRESHOLD, MAX_TUNED_LABEL_THRESHOLD]; a flagged set that no cut in
+    that range produces is not a candidate. A label keeps DEFAULT_LABEL_THRESHOLD without a judged negative, with fewer
+    than MIN_TUNED_POSITIVE_COUNT judged positives, or when no candidate beats the default's F1. Ties among candidates
+    keep the higher threshold, which flags fewer sections.
     """
     thresholds = []
     for label_index in range(probabilities.shape[1]):
         is_judged = judged[:, label_index]
         label_probabilities = probabilities[is_judged, label_index]
         label_actual = actual[is_judged, label_index]
-        if label_actual.all() or not label_actual.any():
+        positive_count = label_actual.sum().item()
+        if label_actual.all() or positive_count < MIN_TUNED_POSITIVE_COUNT:
             thresholds.append(DEFAULT_LABEL_THRESHOLD)
             continue
 
+        # Comparisons run in the probabilities' dtype, so the range and every cut are rounded to it: float32(0.9) is
+        # below the Python 0.9, and the midpoint of adjacent float32 values can round onto the lower one.
+        min_cut = to_dtype_value(MIN_TUNED_LABEL_THRESHOLD, label_probabilities.dtype)
+        max_cut = to_dtype_value(MAX_TUNED_LABEL_THRESHOLD, label_probabilities.dtype)
         candidates = sorted(set(label_probabilities.tolist()), reverse=True)
-        best_f1, best_index = -1.0, 0
+        best_f1, best_threshold = -1.0, None
         for index, candidate in enumerate(candidates):
-            flagged = label_probabilities >= candidate
-            true_positive = (flagged & label_actual).sum().item()
-            false_positive = (flagged & ~label_actual).sum().item()
-            false_negative = (~flagged & label_actual).sum().item()
-            f1 = 2 * true_positive / (2 * true_positive + false_positive + false_negative)
-            if f1 > best_f1:
-                best_f1, best_index = f1, index
+            next_lower = candidates[index + 1] if index + 1 < len(candidates) else None
+            # Flagging down to candidate needs a cut in (next_lower, candidate], which must overlap the allowed range.
+            is_reachable = candidate >= min_cut and (next_lower is None or next_lower < max_cut)
+            if not is_reachable:
+                continue
 
-        best_candidate = candidates[best_index]
-        next_lower = candidates[best_index + 1] if best_index + 1 < len(candidates) else None
-        thresholds.append(best_candidate if next_lower is None else (best_candidate + next_lower) / 2)
+            cut = candidate if next_lower is None else (candidate + next_lower) / 2
+            cut = min(max(to_dtype_value(cut, label_probabilities.dtype), min_cut), max_cut)
+            # Only an unclamped midpoint can round onto next_lower; the candidate (exact, within range) cuts there then.
+            if next_lower is not None and cut <= next_lower:
+                cut = candidate
+            f1 = flagged_f1(label_probabilities, label_actual, cut)
+            if f1 > best_f1:
+                best_f1, best_threshold = f1, cut
+
+        is_better_than_default = (best_threshold is not None
+                                  and best_f1 > flagged_f1(label_probabilities, label_actual, DEFAULT_LABEL_THRESHOLD))
+        thresholds.append(best_threshold if is_better_than_default else DEFAULT_LABEL_THRESHOLD)
     return thresholds
 
 
@@ -601,8 +639,8 @@ class LSTMBaseline:
         log_every_batches = getattr(args, "log_every_batches", DEFAULT_LOG_EVERY_BATCHES)
         schema = json.loads(Path(args.schema).read_text(encoding="utf-8"))
         sample_rate = schema.get("sample_rate_hz")
-        if type(schema.get("schema_version")) is not int or schema["schema_version"] != 1 or isinstance(sample_rate, bool) or not isinstance(sample_rate, (int, float)) or not math.isfinite(sample_rate) or sample_rate <= 0:
-            raise ValueError("Schema requires version 1 and finite positive sample_rate_hz")
+        if type(schema.get("schema_version")) is not int or schema["schema_version"] not in SUPPORTED_SCHEMA_VERSIONS or isinstance(sample_rate, bool) or not isinstance(sample_rate, (int, float)) or not math.isfinite(sample_rate) or sample_rate <= 0:
+            raise ValueError(f"Schema requires a version in {SUPPORTED_SCHEMA_VERSIONS} and finite positive sample_rate_hz")
         for key in ("feature_names", "label_names"):
             names = schema[key]
             if not isinstance(names, list) or not names or any(not isinstance(name, str) or not name.strip() for name in names) or len(set(names)) != len(names):
@@ -617,9 +655,10 @@ class LSTMBaseline:
                               for name in augmentation["features"]} if augmentation is not None else {}
         data_bytes = Path(args.data).read_bytes()
         data_sha256 = hashlib.sha256(data_bytes).hexdigest()
-        records = load_records(args.data, schema["feature_names"], schema["label_names"], sample_rate_hz=sample_rate, data_bytes=data_bytes)
+        records = load_records(args.data, schema["feature_names"], schema["label_names"], sample_rate_hz=sample_rate,
+                               data_bytes=data_bytes, schema_version=schema["schema_version"])
         attach_label_masks(records, schema)
-        splits = {split: [record for record in records if record["split"] == split] for split in ("train", "val", "test")}
+        splits ={split: [record for record in records if record["split"] == split] for split in ("train", "val", "test")}
         if not splits["train"] or not splits["val"]:
             raise ValueError("Nonempty train and val splits required")
         for split in ("train", "val"):
@@ -786,7 +825,8 @@ class LSTMBaseline:
         if type(batch_size) is not int or batch_size <= 0:
             raise ValueError("batch_size must be a positive integer")
         schema = self._checkpoint["schema"]
-        records = load_records(data_path, schema["feature_names"], schema["label_names"], sample_rate_hz=schema["sample_rate_hz"])
+        records = load_records(data_path, schema["feature_names"], schema["label_names"], sample_rate_hz=schema["sample_rate_hz"],
+                               schema_version=schema["schema_version"])
         attach_label_masks(records, schema)
         return evaluate(self.model, records, self._checkpoint["mean"], self._checkpoint["scale"], batch_size,
                         section_feature_indices(schema))
@@ -794,7 +834,8 @@ class LSTMBaseline:
     def predict(self, data_path):
         self._require_model()
         schema = self._checkpoint["schema"]
-        records = load_records(data_path, schema["feature_names"], schema["label_names"], labeled=False, sample_rate_hz=schema["sample_rate_hz"])
+        records = load_records(data_path, schema["feature_names"], schema["label_names"], labeled=False, sample_rate_hz=schema["sample_rate_hz"],
+                               schema_version=schema["schema_version"])
         attach_label_masks(records, schema)
         predictions = []
         self.model.eval()
@@ -805,9 +846,12 @@ class LSTMBaseline:
                 # Labels the scorer never judges in this section were not trained there, so they are not reported.
                 judged_probabilities = {name: probability for name, probability, is_judged
                                         in zip(schema["label_names"], probabilities, record["label_mask"].tolist()) if is_judged}
-                predictions.append({"run_id": record["run_id"], "section_id": record.get("section_id"),
-                                    "schema_version": schema["schema_version"], "model_format_version": self._checkpoint["format_version"],
-                                    "probabilities": judged_probabilities})
+                prediction = {"run_id": record["run_id"], "section_id": record.get("section_id"),
+                              "schema_version": schema["schema_version"], "model_format_version": self._checkpoint["format_version"],
+                              "probabilities": judged_probabilities}
+                # A v2 task record names its task and the route points it spans instead of one section_id.
+                prediction.update({key: record[key] for key in ("task", "points") if key in record})
+                predictions.append(prediction)
         return predictions
 
     def _require_model(self):
@@ -851,7 +895,8 @@ def export_augmented_dataset(args):
 
     data_bytes = Path(args.data).read_bytes()
     records = load_records(args.data, schema["feature_names"], schema["label_names"],
-                           sample_rate_hz=schema["sample_rate_hz"], data_bytes=data_bytes)
+                           sample_rate_hz=schema["sample_rate_hz"], data_bytes=data_bytes,
+                           schema_version=schema["schema_version"])
     raw_records = [json.loads(line) for line in data_bytes.decode("utf-8").splitlines() if line.strip()]
 
     output = Path(args.output)

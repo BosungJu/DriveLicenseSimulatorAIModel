@@ -9,6 +9,7 @@ from src import report
 from src.baseline import load_records, validate_label_sections
 from src.deduction_labels import (APPROACH_SECTION_REASONS, DISQUALIFIABLE_LABELS, DISQUALIFYING_REASONS,
                                   LABEL_NAMES, OBS_LABEL_FILE, OBS_REPORT_DIR, OBS_RUNS_DIR, REASON_LABELS,
+                                  SUPPLEMENT_DERIVED_DIR, SUPPLEMENT_LABEL_FILE, SUPPLEMENT_RAW_DIR,
                                   TRAINING_SECTION_FILE, UNOBSERVABLE_REASONS, assign_splits, build_dataset,
                                   collect_section_labels, find_session_dirs, label_session, parse_args)
 from src.session_predict import DRIVING_LOG_FILE, SECTION_FEATURES, SECTION_RESULT_FILE
@@ -67,6 +68,22 @@ def write_obs_run(run_dir, scope, results, samples):
     """Writes an OBS 2.1 package run: label.json with its scope and the Unity session under reports/."""
     write_log_session(run_dir / OBS_REPORT_DIR, results, samples)
     (run_dir / OBS_LABEL_FILE).write_text(json.dumps({"run": run_dir.name, "scope": scope}), encoding="utf-8")
+
+
+def write_supplement_run(package_root, run_id, scope, results, samples, attempt_dir=None, is_accepted=True):
+    """Writes a supplement package run: raw/[attempt_dir/]<run id>/reports/ and, when accepted,
+    derived/<run id>/labels.json with its scope. Returns the raw run folder."""
+    raw_parent = package_root / SUPPLEMENT_RAW_DIR
+    if attempt_dir is not None:
+        raw_parent = raw_parent / attempt_dir
+    run_dir = raw_parent / run_id
+    write_log_session(run_dir / OBS_REPORT_DIR, results, samples)
+    if is_accepted:
+        derived_dir = package_root / SUPPLEMENT_DERIVED_DIR / run_id
+        derived_dir.mkdir(parents=True)
+        (derived_dir / SUPPLEMENT_LABEL_FILE).write_text(json.dumps({"run_id": run_id, "scope": scope}),
+                                                         encoding="utf-8")
+    return run_dir
 
 
 def obs_samples(point_numbers):
@@ -331,6 +348,60 @@ class DeductionLabelTests(unittest.TestCase):
 
         self.assertEqual([(record["run_id"], record["section_id"]) for record in records],
                          [("obs21-train-left10-001", 1)])
+
+    #endregion
+
+    #region Supplement package runs
+
+    def test_FindSessionDirs_SupplementPackage_FindsAcceptedRawRunsInRunIdOrder(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package_root = Path(directory) / "Unity-Train-supplement"
+            results = dict(section_results([0, 1], []), sampleRateHz=50.0)
+            direct_run = write_supplement_run(package_root, "supp-001", [0, 1], results, obs_samples([0]))
+            attempt_run = write_supplement_run(package_root, "supp-002", [0, 1], results, obs_samples([0]),
+                                               attempt_dir="attempt-002")
+            # A rejected attempt keeps its raw session but has no derived labels.json.
+            write_supplement_run(package_root, "supp-003", [0, 1], results, obs_samples([0]),
+                                 attempt_dir="attempt-003", is_accepted=False)
+
+            from_package = find_session_dirs([package_root])
+            from_run_and_reports = find_session_dirs([attempt_run, direct_run / OBS_REPORT_DIR])
+
+        self.assertEqual(from_package, [direct_run, attempt_run])
+        self.assertEqual(from_run_and_reports, [attempt_run, direct_run])
+
+    def test_LabelSession_SupplementRun_KeepsDerivedScopeSectionsUnderRunId(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package_root = Path(directory) / "Unity-Train-supplement"
+            results = dict(section_results([0, 1, 2, 3], [deduction(0, "OverSpeed"),
+                                                          deduction(2, "HillRollback", 10),
+                                                          deduction(2, "HillRollbackOver", 0, True)]),
+                           sampleRateHz=50.00001907348633)
+            run_dir = write_supplement_run(package_root, "supp-027-hill", [1, 3], results, obs_samples([0, 1, 2]),
+                                           attempt_dir="attempt-027")
+
+            records, masked, unrecorded = label_session(run_dir)
+
+        self.assertEqual([(record["run_id"], record["section_id"]) for record in records],
+                         [("supp-027-hill", 1), ("supp-027-hill", 2)])
+        self.assertEqual(records[0]["labels"], [0] * len(LABEL_NAMES))
+        self.assertEqual(records[1]["labels"], [int(name == "hill_rollback") for name in LABEL_NAMES])
+        # The rollback disqualification leaves the other disqualifiable labels of its section unjudged.
+        self.assertEqual(records[1]["unjudged_labels"],
+                         [label for label in DISQUALIFIABLE_LABELS if label != "hill_rollback"])
+        self.assertEqual((masked, unrecorded), (1, 0))
+
+    def test_FindSessionDirs_SupplementAcceptedRunWithoutRawSession_Fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package_root = Path(directory) / "Unity-Train-supplement"
+            results = dict(section_results([0, 1], []), sampleRateHz=50.0)
+            write_supplement_run(package_root, "supp-001", [0, 1], results, obs_samples([0]))
+            orphan_dir = package_root / SUPPLEMENT_DERIVED_DIR / "supp-002"
+            orphan_dir.mkdir()
+            (orphan_dir / SUPPLEMENT_LABEL_FILE).write_text(json.dumps({"scope": [0, 1]}), encoding="utf-8")
+
+            with self.assertRaisesRegex(ValueError, "supp-002: expected one raw session"):
+                find_session_dirs([package_root])
 
     #endregion
 

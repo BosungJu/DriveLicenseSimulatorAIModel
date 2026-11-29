@@ -1,0 +1,30 @@
+{
+  "schema_version": 2,
+  "sample_rate_hz": 50,
+  "feature_names": ["speed_kmh", "accel_mps2", "yaw_rate_dps", "steering_input", "throttle_input", "brake_input",
+                    "gear_park", "gear_reverse", "gear_neutral", "gear_drive", "parking_brake_on",
+                    "engine_on", "left_signal_on", "right_signal_on", "hazard_on", "headlight_on", "high_beam_on",
+                    "seat_belt_on", "horn_on",
+                    "section_start", "section_acceleration", "section_emergency", "section_hill_stop", "section_signal",
+                    "section_left_turn", "section_right_turn", "section_parking", "section_finish_approach",
+                    "task_start", "task_hill", "task_emergency", "task_signal", "task_left_turn", "task_right_turn",
+                    "task_parking", "task_acceleration", "task_finish_approach", "task_transit",
+                    "task_elapsed_s", "since_first_stop_s", "time_limit_ratio"],
+  "continuous_features": ["speed_kmh", "accel_mps2", "yaw_rate_dps", "steering_input", "throttle_input", "brake_input",
+                          "task_elapsed_s", "since_first_stop_s", "time_limit_ratio"],
+  "label_names": ["stop_failure", "hill_rollback", "over_speed", "insufficient_acceleration", "section_time_over",
+                  "turn_signal_missing", "hazard_light_error", "vehicle_device_error", "parking_brake_missing"],
+  "section_features": ["task_start", "task_hill", "task_emergency", "task_signal", "task_left_turn", "task_right_turn",
+                       "task_parking", "task_acceleration", "task_finish_approach", "task_transit"],
+  "label_sections": {
+    "stop_failure": ["task_hill", "task_emergency"],
+    "hill_rollback": ["task_hill"],
+    "over_speed": "all",
+    "insufficient_acceleration": ["task_acceleration"],
+    "section_time_over": ["task_start", "task_hill", "task_parking"],
+    "turn_signal_missing": ["task_start", "task_left_turn", "task_right_turn", "task_finish_approach"],
+    "hazard_light_error": ["task_emergency"],
+    "vehicle_device_error": "all",
+    "parking_brake_missing": ["task_parking"]
+  }
+}

@@ -232,13 +232,19 @@ $downloads = "$env:USERPROFILE\Downloads"
 $local = Get-ChildItem "$env:USERPROFILE\AppData\LocalLow\DefaultCompany\DrivingTestSimulator\AIReport" -Directory |
     Where-Object Name -ne "20261110_053702_177" | ForEach-Object FullName
 .\.venv\Scripts\python.exe src/deduction_labels.py "$downloads\AIReport" @local "$downloads\AIReport2_8개\AIReport" "$downloads\AIReport3" `
+        "$downloads\AIReport4" `
     --train-only "$downloads\Unity-OBS21-final-train-118-20261126" "$downloads\Unity-OBS22-develop758eb30-emergency04-20261127" `
+        "$downloads\Unity-Train-supplement-OBS21-OBS22-48-20261129" `
     --output res/train/sections.jsonl --val-ratio 0.2 --test-ratio 0.2 --seed 42
 ```
 
+보강 수집 패키지(`Unity-Train-supplement-*`)는 한 run을 두 곳에 나눠 둡니다. scope는 `derived/<run_id>/labels.json`, Unity 세션은 `raw/<run_id>/reports/` 또는 `raw/attempt-<번호>/<run_id>/reports/`에 있습니다. 패키지 폴더를 지정하면 `derived/`에 있는 채택 run만 읽고, 각 run의 raw 세션을 찾아 OBS 2.1 run과 같은 규칙(scope 구간만, run 폴더 이름이 run_id, 실격 마스크)으로 라벨을 붙입니다. 미채택·중단 run은 `derived/`에 없으므로 raw에 남아 있어도 쓰지 않습니다. 채택 run의 raw 세션이 없거나 둘 이상이면 오류입니다. 개별 raw run 폴더나 `raw/attempt-<번호>` 폴더를 지정해도 됩니다. `raw/` 폴더 자체는 바로 아래 run만 찾으므로 패키지 폴더를 지정하세요. 모델 입력은 다른 세션과 같은 `driving_log.csv` 33열이며, 패키지의 `derived/*/inputs.json`(OBS 파생 배열)과 `labels.json`의 팀 라벨 관련 필드는 쓰지 않습니다.
+
+2026-11-29 보강 패키지는 봉담 자동 제어 48 run(64구간)입니다. 돌발 [4, 5) 16 run은 정상 4, hazard_light_error 12(EmergencyHazardEarly·Late·NotOff 각 4), 경사로 [1, 3) 16 run은 정상 4, hill_rollback 12(HillRollback 6, HillRollbackOver 실격 6; 실격 run의 2번 구간은 stop_failure·section_time_over·vehicle_device_error 판정 불가), 가속 [13, 14) 16 run은 정상 4, insufficient_acceleration 12입니다. 가속 run은 12번 지점에서 출발한 구간 연습 방식이라 0→12 앞 과제를 포함하지 않습니다.
+
 OBS 2.2 돌발 패키지(봉담 4번, scope [4, 5))도 같은 형식이라 그대로 읽습니다. 패키지가 더한 `emergency_active` 상태는 쓰지 않습니다. 봉담 4번은 경계 진입과 동시에 돌발이 시작되므로 `section_emergency` feature로 충분하고, 비상등은 `hazard_on`으로 관측됩니다. 12 run은 정상 4, EmergencyStopLate 2(stop_failure), EmergencyHazardEarly·Late·NotOff 각 2(hazard_light_error 6)입니다.
 
-현재 `res/train/sections.jsonl`(2026-11-27)은 이 명령으로 만들었습니다. 사람 주행 45세션은 train 27 / val 9 / test 9로 나뉘고, OBS21 118 run(150구간)과 OBS22 12 run(12구간)은 train에만 들어갑니다. 전체 639구간, 약 83MB입니다. OBS22를 더해도 기존 627구간의 split은 같습니다. hazard_light_error 판정 구간은 OBS22에만 있어서 val/test와 교차 검증에서는 이 라벨을 평가할 수 없습니다. 세션 수가 바뀌어 이전 26세션 데이터와 split이 다르므로, 위 학습·교차 검증 수치와 직접 비교하지 마세요. OBS21에서 target=1인데 모든 라벨이 0인 20개 run은 제외 사유(SignalViolation 8, SignalLongStop 4, ParkingLineTouch·ParkingBrakeNotApplied·ParkingTimeOver 각 2, WiperNotOperated 2)만 있는 경우입니다. train 전용 레코드에는 `train_only: true`가 붙습니다. `cross_validate.py`는 이 레코드를 fold 배정에서 빼고 모든 fold의 train으로만 사용합니다(결과 JSON의 `train_only_sections`). 따라서 fold val은 사람 주행 세션만으로 평가됩니다. `train_only` 레코드의 split이 train이 아니면 오류입니다.
+현재 `res/train/sections.jsonl`(2026-11-29, AIReport4 추가)은 이 명령으로 만들었습니다. 사람 주행 53세션은 train 31 / val 11 / test 11로 나뉩니다(구간 344 / 143 / 110). OBS21 118 run(150구간), OBS22 12 run(12구간), 보강 48 run(64구간)은 train에만 들어갑니다. 전체 823구간입니다. AIReport4는 사람 주행 전체 코스 8세션(120구간)이며 대부분 경사로 후퇴 실격이 있습니다. 세션 수가 45에서 53으로 바뀌어 val/test 배정이 처음부터 다시 섞였으므로, 703구간 이하 데이터의 학습·교차 검증 수치와 직접 비교하지 마세요. 이전 703구간 파일은 `artifacts/sections.before-aireport4.20261129.jsonl`입니다. AIReport4 중 test에는 1세션(`20261129_121111_711`)만 들어가고 val에는 없습니다. 그래서 hill_rollback 양성은 test 1개뿐이고, hazard_light_error 양성(AIReport4 1세션)은 train에만 있어 이 라벨은 여전히 val/test로 평가할 수 없습니다. OBS21에서 target=1인데 모든 라벨이 0인 20개 run은 제외 사유(SignalViolation 8, SignalLongStop 4, ParkingLineTouch·ParkingBrakeNotApplied·ParkingTimeOver 각 2, WiperNotOperated 2)만 있는 경우입니다. train 전용 레코드에는 `train_only: true`가 붙습니다. `cross_validate.py`는 이 레코드를 fold 배정에서 빼고 모든 fold의 train으로만 사용합니다(결과 JSON의 `train_only_sections`). 따라서 fold val은 사람 주행 세션만으로 평가됩니다. `train_only` 레코드의 split이 train이 아니면 오류입니다.
 
 GearNotOperated(N 기어 + 주차 브레이크)와 StartTurnSignalNotOperated(좌측 방향지시등)는 출발 구간의 무작위 기기조작 지시 판정이며, 각각 기어·주차 브레이크와 방향지시등 feature로 관측할 수 있습니다.
 
@@ -281,6 +287,159 @@ Unity `DrivingScoreSheet.cs`의 `DrivingDeductionReason`을 기준으로 세 표
 - 평가 출력의 `per_label`에 `judged_count`(판정된 구간 수)가 추가되고, `per_section`에 section_features 종류별 BCE·micro F1·라벨별 지표가 나옵니다. 여러 종류가 켜진 구간은 각 종류에 모두 집계됩니다. 판정 항목이 없으면 bce는 null입니다.
 - 상수 기준선의 라벨 빈도도 판정 구간에서만 계산합니다. 어떤 train 구간에서도 판정되지 않는 라벨은 경고합니다.
 - 추론의 `probabilities`에는 그 구간에서 판정되는 라벨만 들어갑니다. 스키마가 checkpoint에 저장되므로 추론 시 같은 마스크를 사용합니다. `label_sections`를 추가한 스키마는 재학습이 필요합니다.
+
+## 데이터 계약 v2: 과제 단위 기록 (`--unit task`)
+
+v1은 route point마다 기록 하나를 만듭니다. v2는 **채점 과제마다** 기록 하나를 만들어, 과제가 시작하고 끝나는 시각과 과제 안의 경과 시간을 모델이 볼 수 있게 합니다. 원본 파일은 바꾸지 않습니다. `deduction_labels.py --unit task`가 `driving_log.csv`와 `section_results.json`으로 `res/train/tasks.jsonl`을 새로 만들고, 추론도 `session_predict.build_task_records`로 같은 기록을 만듭니다. Unity의 `training_sections.jsonl`은 point 단위라 v2에서는 쓰지 않습니다. 원래 데이터 계약 v1은 바뀌지 않으며, 스키마의 `schema_version`이 checkpoint와 기록의 계약을 정합니다.
+
+- **과제 범위**: 과제는 Unity `section_*` flag(`DrivingSectionTraits`)가 켜진 프레임입니다. 이 flag는 판정기가 채점하는 구간에만 켜집니다. 경사로는 정지 단계(hill_1)만, 가속과 주차는 출구 단계를 뺀 구간입니다. 그래서 과제 기록은 판정기가 켜진 구간과 같은 범위의 기록 프레임으로 시작하고 끝납니다. 판정기의 실제 채점 시각과 경계 프레임의 차이는 검증하지 않았습니다.
+  - 같은 명령의 연속 단계(T_TEST_0, T_TEST_1, …)는 한 과제로 묶습니다. 주차 코스 전체가 기록 하나입니다.
+  - 단계가 없는 명령은 point마다 별개 과제입니다. 이웃한 두 좌회전은 두 과제입니다.
+- **겹침**: 두 판정이 함께 켜진 프레임(좌회전 + 돌발)은 두 과제 기록에 모두 들어갑니다.
+- **이동 구간**: 어떤 flag도 없는 프레임(경사로 접근 hill_0 등)은 point별 `transit` 과제가 됩니다. 이 과제는 코스 전체 라벨만 판정합니다.
+- **추가 feature**: driving log 28열 뒤에 다음을 붙입니다.
+  - `task_*` one-hot 10개: 기록의 과제 종류이며, 스키마의 `section_features`입니다.
+  - `task_elapsed_s`: 과제 첫 프레임부터 지난 초
+  - `since_first_stop_s`: 과제 안에서 처음 1 km/h 이하가 된 뒤 지난 초. 정지 전에는 0입니다.
+  - `time_limit_ratio`: 과제의 시간 측정값을 Unity 제한시간으로 나눈 값입니다. 비율 1.0이 각 과제의 제한시간이므로, 제한시간이 달라도 기준 하나를 공유하도록 만든 feature입니다. 판정 주기와 기록 프레임이 달라, 제한시간을 넘긴 직후 과제가 끝나면 감점된 기록의 비율이 1.0 이하일 수도 있습니다. 이번 데이터에서 관측한 분리 결과는 아래 [제한시간 비율 feature 추가](#제한시간-비율-feature-추가-2026-11-29)에 있습니다. 과제별 정의는 다음과 같고(`TASK_TIME_LIMITS`, Simulator 씬 값과 같음), 시간 제한이 없는 과제는 0입니다.
+    - 출발: 과제 경과 시간 / 30초
+    - 경사로: 첫 정지 후 시간 / 30초
+    - 주차: 과제 경과 시간 / 120초
+    - 돌발: 첫 정지까지 걸린 시간 / 2초. 정지한 뒤에는 그 값으로 고정됩니다.
+
+  생성기는 스키마에 적힌 앞부분 feature만 기록에 넣으므로, `time_limit_ratio` 이전에 학습한 v2 checkpoint도 원본 세션에서 그대로 추론할 수 있습니다(2026-11-29 AIReport4 세션으로 두 checkpoint 모두 `session_predict.py` 실행 확인).
+
+  시간 feature의 최댓값은 mean_max pooling 뒤에도 남아 출발·경사로 통과·돌발 정지·주차 제한시간을 관측할 수 있게 합니다. 정지 기준은 Unity `DrivingScoringSettings.stoppedSpeedKmh`(1 km/h)입니다.
+- **라벨**:
+  - 감점 `command`의 과제(단계 접미사 제거, 대소문자 무시)에 붙입니다. 종료 방향지시등(`end`)은 종료 직전 과제에 붙습니다.
+  - 코스 전체 라벨(over_speed, vehicle_device_error)은 그 point의 모든 과제에 붙습니다. 겹친 프레임의 과속이 두 기록 모두에 있기 때문입니다.
+  - 주차 코스가 기록 하나라서 `ParkingTimeOver`(→ section_time_over)와 `ParkingBrakeNotApplied`(→ 새 라벨 `parking_brake_missing`)를 학습합니다. `ParkingLineTouch`는 여전히 제외합니다.
+  - 모르는 명령은 오류입니다(`COMMAND_TASKS`).
+- **실격 마스크**: 실격 point에 닿는 과제부터 v1과 같은 규칙으로 판정 불가 라벨을 적습니다.
+- **OBS·보강 scope**: scope 안에서 시작하는 과제만 씁니다.
+- **split**: split 단위가 run/driver이므로, 같은 세션 목록이면 v1과 같은 val/test 배정이 나옵니다.
+- **보고서**: `report.py`는 과제 예측을 첫 point에 붙입니다. 같은 point에서 시작하는 과제는 라벨별 높은 확률과 표시 라벨 합집합으로 합칩니다.
+
+```powershell
+# 위 감점 기반 라벨 명령과 같은 입력에 --unit task와 출력 경로만 바꿉니다.
+.\.venv\Scripts\python.exe src/deduction_labels.py <같은 세션·패키지 인자> --unit task --output res/train/tasks.jsonl --val-ratio 0.2 --test-ratio 0.2 --seed 42
+.\.venv\Scripts\python.exe src/baseline.py train --config res/configs/train-config.task-bias-copies.json --epochs 20 --device cuda:0
+```
+
+2026-11-29 데이터(823 point 구간)에서는 과제 기록 733개가 만들어졌고, 과제가 없는 양성 감점은 0건이었습니다. 두 데이터셋의 세션 × 라벨 양성을 대조하면 v1 양성은 모두 v2에 있습니다. 늘어난 것은 parking_brake_missing 31개와 주차 시간 초과에 따른 section_time_over 3개(모두 train)뿐입니다.
+
+### point 단위 대 과제 단위 (2026-11-29, 같은 세션·split·설정)
+
+두 데이터셋으로 같은 설정(bias-copies, mean_max, 20 epoch, seed 42, cuda:0)을 학습했습니다. point 단위는 `artifacts/lstm-bias-copies-meanmax-aireport4-20261129.pt`, 과제 단위는 `artifacts/lstm-task-bias-copies-meanmax-20261129.pt`(결과 `artifacts/results/train-result-task-meanmax-20261129.json`)입니다. 기록 수가 달라(val 143 / 121, test 110 / 89) 기록 단위 F1은 직접 비교하기 어렵습니다. 그래서 세션 × 라벨(그 세션에서 그 라벨이 판정되었는지, 양성인지, 한 기록이라도 0.5 이상인지)로도 비교했습니다. 아래는 확률 0.5 기준입니다.
+
+| 기준 | point val | 과제 val | point test | 과제 test |
+| --- | --- | --- | --- | --- |
+| 기록 단위 micro F1 (전체 라벨) | 0.832 | 0.851 | 0.889 | 0.887 |
+| 세션 × 라벨 micro F1 (공통 8개 라벨) | 0.755 (20 / 1 / 12) | 0.778 (21 / 1 / 11) | 0.857 (18 / 1 / 5) | 0.909 (20 / 1 / 3) |
+
+괄호는 TP / FP / FN입니다. point 단위가 판정하는 세션 × 라벨 쌍(val 57, test 54)은 모두 과제 단위도 판정하고, 이 공통 쌍에서 두 데이터셋의 정답은 모두 같습니다. 과제 단위가 더 판정하는 쌍(val 2, test 5)은 주차 과제의 section_time_over이며 위 공통 8개 라벨 점수에는 들어가지 않습니다. 세션 기준 라벨별 변화는 다음과 같습니다.
+
+- 좋아진 라벨:
+  - stop_failure: val 0/5 → 1/5
+  - section_time_over: val 0/3 → 1/3, test 0/1 → 1/1. 단, test 세션의 정답은 출발 시간 초과인데, 과제 단위가 표시한 것은 같은 세션의 주차 기록입니다(아래 기록별 분석).
+  - turn_signal_missing: val 8/9 → 9/9
+  - over_speed: test 3/5 → 5/5
+- 나빠진 라벨:
+  - vehicle_device_error: val 5/6 → 3/6
+  - insufficient_acceleration: test 2/2 → 1/2
+- 새 라벨 parking_brake_missing: val 6/6, test 5/7이며 오탐은 0입니다.
+
+오탐은 두 방식 모두 세션 기준으로 val 1, test 1입니다. seed 하나의 단일 학습이고 val/test가 11세션씩이라, 라벨별 한두 개 차이는 우연일 수 있습니다.
+
+section_time_over를 기록별로 보면, 맞힌 것은 경사로 132.7초(val, 확률 0.959)와 주차 144.6초(test, 0.792)입니다. 두 기록 모두 정답이 1입니다(HillPassTimeOver, ParkingTimeOver). 출발 시간 초과는 val 2개(30.6초, 37.3초)와 test 1개(45.1초)를 모두 놓쳤습니다(확률 0.009~0.209). 출발 음성은 최대 21.7초로 길이만으로 완벽히 갈리는데도 놓친 것입니다. 원인은 과제마다 제한시간이 다른 데(출발 30초, 경사로 정지 후 30초, 주차 120초) 있는 것으로 보입니다. 정규화 기준이 주차의 긴 시간에 맞춰져 출발의 20초대와 30초대 차이가 작고, 출발 양성은 train에 4개뿐입니다. 경과 시간을 그 과제의 Unity 제한시간으로 나눈 비율 feature를 넣으면, 모든 과제의 기준이 1.0으로 같아져 양성 11개를 함께 학습할 수 있습니다. 이것이 다음 후보입니다.
+
+### 제한시간 비율 feature 추가 (2026-11-29)
+
+`time_limit_ratio`를 더한 과제 데이터(비율 열 외에는 이전 `artifacts/tasks.before-ratio.20261129.jsonl`과 같음)로 같은 설정을 학습했습니다. 결과는 `artifacts/lstm-ratio.pt`(학습 당시 이름 `lstm-task-ratio-bias-copies-meanmax-20261129.pt`), `artifacts/results/train-result-task-ratio-meanmax-20261129.json`이고, 최적 epoch는 7(val BCE 0.236)입니다.
+
+이번 데이터 733개 기록에서는 기록별 비율 최댓값이 시간 규칙 감점을 완벽히 갈랐습니다. 판정 대상 기록 중 비율 1.0 이하인 양성과 1.0 초과인 음성은 각각 0건이었습니다(실격 후 판정 불가 기록 제외).
+
+| 대상 | 양성 비율 최솟값 | 음성 비율 최댓값 |
+| --- | --- | --- |
+| 출발 section_time_over | 1.011 (7개) | 0.969 (48개) |
+| 경사로 section_time_over | 1.013 (4개) | 0.860 (26개) |
+| 주차 section_time_over | 1.058 (5개) | 0.965 (34개) |
+| 돌발 stop_failure (EmergencyStopLate) | 1.060 (9개) | 0.430 (26개) |
+
+| 모델 | 세션 × 라벨 val | 세션 × 라벨 test | 기록 단위 val | 기록 단위 test |
+| --- | --- | --- | --- | --- |
+| point 단위 | 0.755 (20 / 1 / 12) | 0.857 (18 / 1 / 5) | 0.832 | 0.889 |
+| 과제 단위 | 0.778 (21 / 1 / 11) | **0.909** (20 / 1 / 3) | 0.851 | 0.887 |
+| 과제 + 비율 | **0.847** (25 / 2 / 7) | 0.837 (18 / 2 / 5) | 0.859 | 0.872 |
+
+세션 × 라벨은 공통 8개 라벨 micro F1(TP / FP / FN)이고, 기록 단위는 전체 라벨 micro F1입니다. 둘 다 확률 0.5 기준입니다. 세 모델이 판정하는 공통 쌍의 정답은 모두 같습니다.
+
+- **val:** 비율 모델이 크게 좋아졌습니다. over_speed가 6/8 → 8/8, vehicle_device_error가 3/6 → 5/6으로 올랐습니다.
+- **test:** 오히려 내려갔습니다. over_speed 5/5 → 4/5, turn_signal_missing 7/7 → 6/7이고, hill_rollback과 vehicle_device_error에 오탐이 1개씩 생겼습니다. 비율과 직접 관계없는 라벨들이 흔들린 것입니다.
+- val과 test가 반대로 움직이고 seed 하나의 단일 학습이라, 이 차이만으로 어느 쪽이 낫다고 판단할 수 없습니다.
+
+section_time_over 세션 수는 바뀌지 않았지만 출발 기록의 확률은 크게 올랐습니다.
+
+| 출발 시간 초과 | 비율 | 과제 단위 | 과제 + 비율 |
+| --- | --- | --- | --- |
+| val 30.6초 | 1.02 | 0.017 | 0.290 |
+| val 37.3초 | 1.24 | 0.009 | 0.488 |
+| test 45.1초 | 1.50 | 0.209 | 0.441 |
+
+같은 split 출발 음성의 최고 확률(val 0.255, test 0.319)보다는 위에 있어 순서는 맞지만, 0.5에는 못 미칩니다. 비율이 선형으로 완벽히 갈리는데도 모델이 덜 확신하는 이유로 두 가지를 의심합니다.
+
+- train 양성이 출발 4개를 포함해 16개뿐입니다.
+- 비율이 LSTM 은닉 상태를 거쳐야만 출력층에 닿습니다.
+
+경사로 stop_failure(HillNotStopped, 정지하지 않음)는 시간 규칙이 아니라 비율과 관계없고, 여전히 약합니다(val 1/5).
+
+### seed 5개 비교와 사용 모델 결정 (2026-11-29)
+
+seed 하나로는 val과 test가 반대로 움직였으므로, 세 모델을 seed 42, 7, 123, 2024, 31337로 학습해 비교했습니다. 데이터·스키마·설정은 위 seed 42 모델과 같고(데이터 해시 일치), `augmentation_seed`는 seed + 1,000,003입니다. 학습은 한 번에 하나씩 했습니다. 세 학습을 GPU 하나에서 동시에 돌리면 CPU가 포화되어 epoch이 17초에서 50초 안팎으로 늘고, 프로세스당 스레드를 5개로 줄여도 같았습니다.
+
+| 모델 | 세션 × 라벨 val (57쌍) | 세션 × 라벨 test (54쌍) | 평균 |
+| --- | --- | --- | --- |
+| point 단위 | 0.805 ± 0.035 (0.755~0.842) | 0.850 ± 0.027 (0.810~0.884) | 0.828 |
+| 과제 단위 | 0.832 ± 0.038 (0.778~0.881) | 0.893 ± 0.031 (0.857~0.930) | 0.863 |
+| 과제 + 비율 | 0.845 ± 0.026 (0.807~0.881) | 0.874 ± 0.045 (0.837~0.933) | 0.860 |
+
+세 모델이 모두 판정하는 쌍의 micro F1이며, 평균 ± 표본 표준편차와 (최소~최대)입니다. 확률 0.5 기준입니다.
+
+- **과제 단위 대 point 단위:** 같은 seed끼리 val 5/5, test 4/5에서 과제 단위가 높고, 평균 차이(0.03~0.04)가 표준편차와 비슷하거나 큽니다. 과제 단위가 낫다고 판단합니다.
+- **비율 대 과제 단위:** 같은 seed끼리 val은 비율 3승, 과제 1승, 무승부 1번이고, test는 과제 3승, 비율 2승입니다. 평균 차이(0.01~0.02)가 표준편차보다 작아 구분되지 않습니다. seed 42에서 보인 val·test 엇갈림도 이 흔들림 범위 안입니다.
+- **section_time_over 평균 TP / FP / FN:** val(양성 3)은 point 0 / 0.4 / 3.0, 과제 1.0 / 0.2 / 2.0, 비율 1.4 / 0 / 1.6입니다. test(양성 1)는 point 0 / 0 / 1.0, 과제 0.8 / 0 / 0.2, 비율 1.0 / 0 / 0입니다. 비율 모델이 조금 더 맞히고 오탐이 없지만 양성이 4개뿐입니다.
+- **비율 모델의 오탐:** test hill_rollback 평균 0.6, vehicle_device_error 0.8로, 과제 단위(0, 0.4)보다 조금 많습니다.
+- **공통 약점:** stop_failure는 세 모델 모두 val 양성 5개 중 평균 0.6~1.4개만 맞힙니다.
+- **최적 epoch:** 과제 단위는 19, 19, 12, 7, 14로 늦게 나오는 seed가 있고, 비율은 7~17, point는 4~9입니다.
+
+**결정:** 과제 단위 + 비율 모델을 사용합니다. 전체 성능은 과제 단위와 같은 수준이고, 목표였던 시간 초과를 조금 더 맞히며 추가 비용이 없기 때문입니다. 사용 checkpoint는 seed 42 가중치에 모든 라벨 기준값을 0.5로 고정한 `artifacts/lstm-ratio-t050.pt`입니다. 성능이 가장 좋은 seed를 고르면 그 seed가 운 좋게 잘 나온 것이 결과에 섞이므로, 원래 seed 42 가중치를 그대로 씁니다. 학습 설정은 `res/configs/train-config.task-bias-copies.json`, 데이터는 `deduction_labels.py --unit task`로 만듭니다. Unity `ReportGenerationRunner`의 `Checkpoint Path`에 이 파일을 지정하면 `session_predict.py`가 checkpoint의 `schema_version` 2를 보고 과제 단위로 추론합니다(AIReport4 세션 복사본으로 과제 14개 예측과 `report.build_report_input` 병합 확인). seed별 checkpoint는 scratch 폴더에서만 학습해 남기지 않았고, 집계 결과는 `artifacts/results/seed-compare-20261129.txt`에 있습니다. 결정 후 point 단위 checkpoint(`lstm-bias-copies-meanmax-aireport4-20261129.pt`와 `-t050-`)와 비율 없는 과제 단위 checkpoint(`lstm-task-bias-copies-meanmax-20261129.pt`)는 삭제했습니다. 학습 결과 JSON(`artifacts/results/`)과 비율 이전 데이터(`artifacts/tasks.before-ratio.20261129.jsonl`)는 남아 있어, 같은 명령으로 다시 학습할 수 있습니다.
+
+### 다른 PC용 실행 패키지 (`tools/build_runtime_package.ps1`)
+
+Unity 보고서 생성에 필요한 실행 환경을 zip 하나로 만듭니다. 압축을 풀면 바로 `src/report.py`를 실행할 수 있어, 대상 PC에 Python이나 패키지를 설치하지 않아도 됩니다.
+
+```powershell
+pwsh tools/build_runtime_package.ps1 -SmokeSession <확인용 세션 폴더>
+# 결과: artifacts/package/DriveLicenseAIRuntime.zip (약 140 MB, 압축 해제 약 530 MB)
+```
+
+빌드는 실행마다 새로 만든 임시 폴더에서 하고 끝나면 그 폴더만 지웁니다. 기존 zip은 새 zip이 완성된 뒤에 교체됩니다.
+
+- **구성**:
+  - `.venv\Scripts\python.exe`: 독립 실행형 CPython 3.12
+  - torch(CPU)와 openai: 개발 환경과 같은 버전
+  - `src`: 실행에 필요한 4개 파일(report, session_predict, baseline, model)
+  - `artifacts\<checkpoint>`: 기본은 `lstm-ratio-t050.pt`이고, `-Checkpoint`로 바꿀 수 있습니다.
+  - `README.txt`: Unity 설정 방법
+- **`.venv` 구조**: 일반 venv는 `pyvenv.cfg`에 원래 Python의 절대 경로가 들어가 다른 폴더로 옮기면 실행되지 않습니다. 그래서 `.venv\Scripts`에 위치를 옮겨도 되는 독립 실행형 Python(`.venv-tools`의 uv 관리본)을 두고, 패키지도 그 안에 바로 설치합니다.
+- **CPU torch를 쓰는 이유**: 이 작은 LSTM은 CPU로 충분히 추론되고, CUDA torch는 수 GB입니다.
+- **포함하지 않는 것**: OpenAI API 키입니다. 대상 PC의 Unity `ReportPipelineSettings`나 `OPENAI_API_KEY` 환경변수로 설정합니다.
+- **빼는 것**: 추론에 쓰지 않는 `torch/include`(C++ 헤더)와 패키지 테스트 데이터입니다. 이 폴더들에 가장 긴 경로가 있어서, 빼고 나면 zip 안의 최장 경로가 126자입니다. Windows 탐색기와 PowerShell 5.1은 전체 경로가 260자를 넘으면 압축을 풀지 못하므로, 압축을 푸는 폴더 경로는 약 130자 이하여야 합니다. README에는 `C:\DriveLicenseAI`처럼 짧은 경로를 안내합니다.
+- **대상 PC 요구사항**: Windows x64. PyTorch가 Microsoft Visual C++ 재배포 패키지(x64)를 쓰는데, Unity가 설치된 PC에는 보통 있습니다.
+- **확인 결과 (2026-11-29, 빌드한 PC에서만 확인)**: 이 PC에서 다른 폴더에 압축을 풀어 확인했습니다.
+  - AIReport4 test 세션 복사본으로 `session_predict.py`를 실행해 과제 14개를 예측했습니다. 개발 환경(CUDA torch) 결과와 비교해 표시 라벨 14/14가 같았고, 확률 차이는 0이었습니다.
+  - PowerShell 5.1로 짧은 경로에 압축을 풀고, Unity와 같은 인수(`report.main([세션, "--checkpoint", ...])`)로 실행했습니다. 실제 openai 클라이언트를 쓰되 `responses.create`만 가짜 응답으로 바꿨고, `report.json`과 `report_input.json`이 저장됐습니다(항목 점수 60/50/44).
+  - 실제 OpenAI 호출과 다른 PC에서의 실행(VC++ 런타임 유무 포함)은 확인하지 않았습니다.
 
 ## 학습과 결과 해석
 
@@ -329,6 +488,42 @@ val은 세션 5개에 양성이 몇 개뿐이라, 한 번의 학습으로 고른
 
 mean_max는 마지막 hidden state만 쓸 때 거의 맞히지 못하던 라벨을 크게 개선했습니다(F1: hill_rollback 0 → 0.857, insufficient_acceleration 0 → 0.750, section_time_over 0 → 0.444, stop_failure 0.444 → 0.750). 구간이 길어(50 Hz, 중앙값 593 프레임) 구간 중간의 사건이 마지막 hidden state에 남지 않던 것으로 보입니다. 이 결과로 `train-config.bias-copies.json`에 `"pooling": "mean_max"`를 넣었습니다. 다만 train BCE가 20 epoch에 0.04까지 내려가고 val BCE는 8 epoch 이후 오르므로 과적합이 더 빠릅니다. 최저 val epoch의 가중치를 저장하므로 결과에는 문제가 없지만, mean_max와 dropout을 함께 쓰는 실험은 따로 확인할 가치가 있습니다. dropout 0.3 + weight decay 0.01은 last pooling에서 효과가 없었습니다. 결과 파일은 `artifacts/results/cv-{baseline,dropout0.3-wd0.01,meanmax}-20261127.json`입니다. hill_rollback(양성 4개)과 insufficient_acceleration(8개)은 표본이 적어 F1 수치의 불확실성이 큽니다.
 
+#### 보강 48 run 추가 학습 (2026-11-29, 703구간 데이터)
+
+보강 패키지(train 전용 64구간)를 더한 데이터로 직전 checkpoint(`lstm-bias-copies-meanmax-20261128.pt`)와 같은 설정(bias-copies, mean_max, 20 epoch, seed 42, cuda:0)을 학습했습니다. val/test 구간이 같아 두 결과를 직접 비교할 수 있습니다. 결과는 `artifacts/lstm-bias-copies-meanmax-supp48-20261129.pt`, `artifacts/results/train-result-meanmax-supp48-20261129.json`입니다.
+
+| 데이터 | 선택 epoch | val BCE | val micro F1 (0.5 / 조정) | test BCE | test micro F1 (0.5 / 조정) |
+| --- | --- | --- | --- | --- | --- |
+| 639구간 (2026-11-28) | 6 | 0.321 | 0.848 / 0.874 | 0.152 | 0.821 / 0.824 |
+| 703구간 (+보강 48 run) | 17 | 0.316 | 0.889 / 0.914 | 0.148 | 0.865 / 0.846 |
+
+수치는 조금 좋아졌지만 seed 하나의 단일 학습입니다. val BCE 곡선이 3 epoch(0.326)과 16~17 epoch(0.316)에 두 번 내려갈 만큼 흔들리므로 개선 폭은 우연 범위일 수 있습니다. 보강 자료가 겨냥한 라벨은 이 split으로 평가할 수 없습니다. val/test에서 hazard_light_error 판정 구간은 0개이고, hill_rollback은 판정 1·2개에 양성이 없으며, insufficient_acceleration 양성은 val 1개뿐입니다(전후 모두 맞힘, 0.5 기준으로는 이번에 새로 맞힘). 이 세 라벨의 val/test 오탐은 전후 모두 0입니다. 사람 주행에서 이 라벨들의 성능을 확인하려면 해당 과제를 포함한 사람 주행 세션을 더 모아야 합니다.
+
+조정 기준값으로 test micro F1이 0.865에서 0.846으로 내려간 원인은 vehicle_device_error 기준값 0.0030(test 오탐 2 → 4)입니다. 같은 가중치에 [라벨별 판정 기준값](#라벨별-판정-기준값)의 범위 제한 규칙으로 val에서 기준값만 다시 골랐습니다. 결과는 `artifacts/lstm-bias-copies-meanmax-supp48-clamped-20261129.pt`이고, checkpoint의 `threshold_retuned_from`에 이전 기준값을 기록했습니다. 재계산은 CPU에서 했기 때문에 CUDA 학습 때와 확률이 소수 넷째 자리에서 다를 수 있습니다.
+
+| 기준값 | vehicle_device_error | section_time_over | val micro F1 | test micro F1 | test TP / FP / FN |
+| --- | --- | --- | --- | --- | --- |
+| 0.5 고정 | 0.5 | 0.5 | 0.889 | 0.865 | 32 / 4 / 6 |
+| 기존 조정 | 0.0030 | 0.118 | 0.914 | 0.846 | 33 / 7 / 5 |
+| 범위 제한 조정 | 0.194 | 0.5 (양성 2개) | 0.899 | 0.857 | 33 / 6 / 5 |
+
+범위 제한으로 vehicle_device_error의 test 오탐은 4개에서 3개로 줄었습니다. over_speed는 기준값 0.397을 유지해 0.5 고정보다 test에서 하나 더 맞히고 하나 더 틀립니다. 결과적으로 test에서 범위 제한 조정은 0.5 고정보다 TP와 FP가 각각 1개, 2개 많고 FN이 1개 적어, micro F1로는 0.5 고정이 조금 낫습니다. 이 값을 보고 규칙을 다시 고치면 test에 과적합되므로, 다음 개선은 교차 검증 fold의 val 예측을 모아 기준값을 고르는 방식으로 확인하세요.
+
+오탐을 줄이는 것을 우선해 사용 기준은 0.5 고정으로 정했습니다(2026-11-29). Unity `ReportGenerationRunner`는 `--checkpoint`만 넘기므로, 같은 가중치에 모든 라벨 기준값을 0.5로 저장한 `-t050` checkpoint를 사용합니다. 이 checkpoint의 `tuned_metrics`는 0.5 기준 지표(`metrics`)와 같고, 이전 기준값은 `threshold_retuned_from`에 있습니다. 학습 코드는 여전히 val 조정 기준값을 저장하므로, 새로 학습한 checkpoint도 0.5로 쓰려면 같은 방식으로 기준값을 고정하거나 `--threshold 0.5`를 주세요.
+
+이 절에서 언급한 703구간 이하의 checkpoint(`lstm-bias-copies-obs22-20261127.pt`, `lstm-bias-copies-meanmax-20261128.pt`, `-supp48-`, `-supp48-clamped-`, `-supp48-t050-`)는 AIReport4 학습 후 삭제했습니다. 결과 JSON(`artifacts/results/`)은 남아 있습니다.
+
+#### AIReport4 추가 학습 (2026-11-29, 823구간 데이터)
+
+사람 주행 8세션(AIReport4)을 분할 대상에 더해 같은 설정(bias-copies, mean_max, 20 epoch, seed 42, cuda:0)으로 학습했습니다. 결과는 `artifacts/lstm-bias-copies-meanmax-aireport4-20261129.pt`, 사용용 0.5 고정본 `artifacts/lstm-bias-copies-meanmax-aireport4-t050-20261129.pt`, `artifacts/results/train-result-meanmax-aireport4-20261129.json`입니다. 두 checkpoint는 과제 단위 모델로 전환한 뒤 삭제했습니다([seed 5개 비교와 사용 모델 결정](#seed-5개-비교와-사용-모델-결정-2026-11-29)). val/test가 다시 섞였으므로 703구간 결과와 직접 비교하지 마세요.
+
+| 기준값 | 선택 epoch | val BCE | val micro F1 | val TP / FP / FN | test BCE | test micro F1 | test TP / FP / FN |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 0.5 고정 (사용) | 7 | 0.267 | 0.832 | 72 / 5 / 24 | 0.156 | 0.889 | 52 / 2 / 11 |
+| val 조정 | 7 | 0.267 | 0.885 | 81 / 6 / 15 | 0.156 | 0.876 | 53 / 5 / 10 |
+
+val BCE는 7 epoch(0.267) 이후 0.29~0.38 사이에서 흔들리며 올라가고, train BCE는 20 epoch에 0.039까지 내려가 과적합이 빠릅니다. 이번에도 test에서는 0.5 고정이 조정 기준값보다 오탐이 적고 F1이 높습니다. 0.5 기준에서 stop_failure는 val 양성 5개를 모두 놓쳤습니다(test는 4개 중 2개 맞힘). section_time_over는 val 3개와 test 1개를 모두 놓쳤습니다. 이 두 라벨은 val 조정 기준값(0.206, 0.213)에서 val 재현율이 오릅니다(stop_failure 0/5 → 4/5, section_time_over 0/3 → 2/3). 하지만 test에서는 stop_failure가 하나 더 맞히는 대신 오탐이 2개 늘고, section_time_over는 그대로입니다.
+
 ### 크기·learning rate 격자 탐색 (`sweep.py`)
 
 `src/sweep.py`는 고정된 train/val split과 같은 seed로 hidden_size × num_layers × learning_rate 조합마다 새 모델을 학습하고 val BCE로 순위를 매깁니다. 교차 검증보다 훨씬 빠르지만 val 세션이 적어 차이가 작으면 우연일 수 있으므로, 상위 설정만 `cross_validate.py`로 다시 확인하세요.
@@ -347,7 +542,12 @@ Get-Content artifacts/logs/sweep-progress.20261127.log -Wait
 
 ### 라벨별 판정 기준값
 
-학습이 끝나면 선택된 모델로 val 확률을 계산해 라벨마다 F1이 가장 높은 기준값을 고릅니다. 기준값은 감점으로 표시한 가장 낮은 확률과 그다음 확률의 중간에 두어 val 표본 위에 걸치지 않게 합니다. val에 그 라벨의 판정된 양성과 음성이 모두 있어야 하며, 없으면 0.5를 유지합니다. 같은 F1이면 높은 기준값(덜 표시)을 고릅니다. 기준값은 checkpoint의 `label_thresholds`에 저장되고, 학습 출력의 `lstm_tuned_thresholds`가 이 기준값으로 계산한 split별 지표입니다. 기준값을 val로 골랐으므로 val 지표는 낙관적이며, **test 지표가 독립 추정치**입니다. val 양성이 몇 개뿐이면 기준값이 그 몇 개에 맞춰지므로 데이터가 늘면 다시 학습하세요.
+학습이 끝나면 선택된 모델로 val 확률을 계산해 라벨마다 F1이 가장 높은 기준값을 고릅니다. 기준값은 감점으로 표시한 가장 낮은 확률과 그다음 확률의 중간에 두어 val 표본 위에 걸치지 않게 하고, 0.1~0.9 범위로 제한합니다(`MIN_TUNED_LABEL_THRESHOLD`, `MAX_TUNED_LABEL_THRESHOLD`). 이 범위 안의 기준값으로 만들 수 없는 표시 조합은 후보에서 뺍니다. 다음 경우에는 0.5를 유지합니다.
+
+- val에 그 라벨의 판정된 음성이 없거나, 판정된 양성이 3개 미만(`MIN_TUNED_POSITIVE_COUNT`)일 때
+- 가장 좋은 후보의 val F1이 0.5 기준의 F1보다 높지 않을 때
+
+후보끼리 F1이 같으면 높은 기준값(덜 표시)을 고릅니다. 범위 제한은 val 9세션에 기준값이 과적합되는 것을 막기 위한 것입니다. 이 규칙이 없을 때는 703구간 모델의 vehicle_device_error 기준값이 0.0030까지 내려갔습니다. 모델이 음성으로 보는 val 양성 두 개(확률 0.031, 0.0042)까지 잡으려 한 결과이고, test에서는 오탐만 2개 늘었습니다. 기준값은 checkpoint의 `label_thresholds`에 저장되고, 학습 출력의 `lstm_tuned_thresholds`가 이 기준값으로 계산한 split별 지표입니다. 기준값을 val로 골랐으므로 val 지표는 낙관적이며, **test 지표가 독립 추정치**입니다. val 양성이 몇 개뿐이면 기준값이 그 몇 개에 맞춰지므로 데이터가 늘면 다시 학습하세요.
 
 `session_predict.py`와 `report.py`는 `--threshold`를 생략하면 checkpoint의 라벨별 기준값을 쓰고, 각 구간의 `threshold`에 판정 라벨별 기준값을 기록합니다. `--threshold 0.5`처럼 숫자를 주면 모든 라벨에 그 값을 씁니다. 기준값이 없는 이전 checkpoint는 모든 라벨 0.5입니다.
 

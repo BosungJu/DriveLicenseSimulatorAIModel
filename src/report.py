@@ -284,6 +284,7 @@ AI 라벨은 공식 감점 범주를 학습한 후보입니다. 공식 감점과
 - turn_signal_missing: 회전·출발·종료 시 방향지시등을 켜지 않았을 가능성
 - hazard_light_error: 돌발 정지 전후 비상등 조작이 늦거나 맞지 않았을 가능성
 - vehicle_device_error: 안전띠·시동·전조등·기어 조작 누락이나 시동 꺼짐 가능성
+- parking_brake_missing: 직각주차 중 정지 상태에서 주차 브레이크를 채우지 않았을 가능성
 - 모르는 라벨은 추측하지 마세요.
   필요하면 해당 구간에 해석되지 않은 AI 개선점 후보가 있다고만 설명하세요.
 
@@ -318,15 +319,66 @@ def load_json(path):
     )
 
 
+def merge_task_predictions(predictions):
+    """Point number -> one prediction for data contract v2 task predictions.
+
+    A task is reported at its first point, so a parking course spanning several points is described once. Tasks
+    starting on the same point (a left turn with an emergency stop) merge into one prediction: the higher
+    probability per label and every flagged label.
+    """
+    predictions_by_point = {}
+
+    for prediction in predictions:
+        point_number = prediction["points"][0]
+        merged = predictions_by_point.get(point_number)
+
+        if merged is None:
+            predictions_by_point[point_number] = dict(
+                prediction,
+                probabilities=dict(prediction["probabilities"]),
+                flagged_labels=list(prediction["flagged_labels"]),
+            )
+            continue
+
+        for label, probability in prediction["probabilities"].items():
+            merged["probabilities"][label] = max(
+                probability,
+                merged["probabilities"].get(label, probability),
+            )
+
+        merged["flagged_labels"] += [
+            label
+            for label in prediction["flagged_labels"]
+            if label not in merged["flagged_labels"]
+        ]
+
+        if isinstance(merged["threshold"], dict):
+            merged["threshold"] = dict(
+                merged["threshold"], **prediction["threshold"]
+            )
+
+    return predictions_by_point
+
+
 def build_report_input(section_results, predictions):
     """Merge official deductions and LSTM predictions by point number."""
     predictions_by_section = {}
 
     if predictions is not None:
-        predictions_by_section = {
-            prediction["section_id"]: prediction
-            for prediction in predictions["sections"]
-        }
+        section_predictions = predictions["sections"]
+        is_task_prediction = any(
+            "points" in prediction for prediction in section_predictions
+        )
+
+        if is_task_prediction:
+            predictions_by_section = merge_task_predictions(
+                section_predictions
+            )
+        else:
+            predictions_by_section = {
+                prediction["section_id"]: prediction
+                for prediction in section_predictions
+            }
 
     deductions_by_section = {}
 

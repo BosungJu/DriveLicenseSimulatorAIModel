@@ -4,4 +4,4 @@ This project builds AI that analyzes user driving and gives feedback for the Uni
 
 Communicate in Korean. Inspect the simulator's AGENTS.md before working there. Preserve existing changes. Do not commit unless requested.
 
-Use Claude via the `claude-review` MCP server for development plan/code reviews when available. Send relevant source or diffs and verification evidence explicitly; the review tool cannot inspect files. Codex evaluates findings and implements justified changes. This MCP integration is for development collaboration, not driving telemetry or runtime coaching.
+Use the `cross-review` MCP server only for development collaboration. Codex calls `review_with_claude`, and Claude calls `review_with_codex`. Pass the changed files and verification evidence. The server collects the scoped Git diff, and the reviewer reports findings in Korean. The author evaluates findings and implements justified changes.

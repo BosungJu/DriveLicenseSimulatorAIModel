@@ -1,7 +1,8 @@
 """Runs the section LSTM on one Unity driving session exported by ReportManager.
 
 Input  (session folder): driving_log.csv (one row per physics step), section_results.json (deductions).
-Output (session folder): sections.jsonl (inference records, data contract v1), predictions.json.
+Output (session folder): sections.jsonl (inference records of the checkpoint's data contract: v1 per route point,
+v2 per scoring task), predictions.json.
 """
 
 import argparse
@@ -37,6 +38,49 @@ BINARY_FEATURES = GEAR_FEATURES + ("brake_applied", "parking_brake_on", "engine_
                                    "hazard_on", "headlight_on", "high_beam_on", "seat_belt_on", "horn_on") + SECTION_FEATURES
 # Unity exports time_s to three decimals, giving at most 0.001 seconds of interval rounding.
 SAMPLE_TIME_TOLERANCE_SECONDS = 0.0011
+
+# Data contract v2: one record per scoring task instead of one per route point.
+TASK_SCHEMA_VERSION = 2
+# Unity command name (DrivingScoringSettings; case-insensitive, step suffix removed) -> task. The finish command's
+# point has no samples; its turn signal is judged on the approach, which the finish-approach flag marks.
+COMMAND_TASKS = {"start": "start", "hill": "hill", "on_emergency": "emergency", "signal": "signal",
+                 "left": "left_turn", "right": "right_turn", "t_test": "parking", "fast": "acceleration",
+                 "end": "finish_approach"}
+# Task -> Unity section flag (DrivingSectionTraits) that is on exactly where the task's judge scores, so a task record
+# starts and ends with its judge: only the hill stop step, and the acceleration and parking runs without exit steps.
+TASK_SECTION_FLAGS = {"start": "section_start", "hill": "section_hill_stop", "emergency": "section_emergency",
+                      "signal": "section_signal", "left_turn": "section_left_turn", "right_turn": "section_right_turn",
+                      "parking": "section_parking", "acceleration": "section_acceleration",
+                      "finish_approach": "section_finish_approach"}
+# Frames no judge scores (such as the hill approach) still carry course-wide deductions like speeding.
+TRANSIT_TASK = "transit"
+TASK_NAMES = tuple(TASK_SECTION_FLAGS) + (TRANSIT_TASK,)
+TASK_FEATURES = tuple(f"task_{name}" for name in TASK_NAMES)
+# Seconds since the task record's first frame, and since its first stopped frame (0 before it). The time limits of
+# the start, the hill pass, the emergency stop and the parking course are measured this way, and their maxima survive
+# mean/max pooling, which drops the sequence length.
+TASK_ELAPSED_FEATURE = "task_elapsed_s"
+SINCE_FIRST_STOP_FEATURE = "since_first_stop_s"
+# The task's timed measure divided by its Unity time limit, so every timed task crosses 1.0 where its judge deducts
+# and one threshold is shared across tasks whose limits differ (0 for tasks without a time limit).
+TIME_LIMIT_RATIO_FEATURE = "time_limit_ratio"
+# Appended after the driving log features, in this order. A schema may list an earlier subset (checkpoints trained
+# before time_limit_ratio), and only the listed features are computed.
+TASK_DERIVED_FEATURES = TASK_FEATURES + (TASK_ELAPSED_FEATURE, SINCE_FIRST_STOP_FEATURE, TIME_LIMIT_RATIO_FEATURE)
+# Unity DrivingScoringSettings.stoppedSpeedKmh: the judges treat a speed at or below this as stopped.
+STOPPED_SPEED_KMH = 1.0
+# Timed measure of a task's judge in DrivingScoringSettings (values as set in the Simulator scene):
+# elapsed = since the task began, since_stop = since its first stop, until_stop = until its first stop.
+ELAPSED_MEASURE = "elapsed"
+SINCE_STOP_MEASURE = "since_stop"
+UNTIL_STOP_MEASURE = "until_stop"
+TASK_TIME_LIMITS = {
+    "start": (ELAPSED_MEASURE, 30.0),          # StartTimeLimitSeconds: StartTimeOver
+    "hill": (SINCE_STOP_MEASURE, 30.0),        # HillPassTimeLimitSeconds: HillPassTimeOver
+    "parking": (ELAPSED_MEASURE, 120.0),       # ParkingTimeLimitSeconds: ParkingTimeOver
+    "emergency": (UNTIL_STOP_MEASURE, 2.0),    # EmergencyStopTimeLimitSeconds: EmergencyStopLate
+}
+COMMAND_STEP_SEPARATOR = "_"
 
 
 def read_driving_log(path):
@@ -101,6 +145,127 @@ def build_section_records(log_rows, feature_names, sample_rate_hz, run_id):
     return records
 
 
+def split_command_step(command):
+    """Unity DrivingSectionAction.SplitStep: (lower-case command name, step index or None).
+
+    Only an all-digit suffix after the last separator is a step, so "on_emergency" and "T_TEST" have no step.
+    """
+    name = command.strip()
+    separator_index = name.rfind(COMMAND_STEP_SEPARATOR)
+    step_text = name[separator_index + 1:]
+    has_step = 0 < separator_index < len(name) - 1 and all("0" <= character <= "9" for character in step_text)
+    if not has_step:
+        return name.lower(), None
+    return name[:separator_index].lower(), int(step_text)
+
+
+def command_task(command):
+    command_name, _ = split_command_step(command)
+    task = COMMAND_TASKS.get(command_name)
+    if task is None:
+        raise ValueError(f"Unknown Unity command {command!r}; add it to COMMAND_TASKS")
+    return task
+
+
+def task_chain_starts(route_sections):
+    """(task, point number) -> first point of the command chain that point belongs to.
+
+    Consecutive steps of one command (T_TEST_0, T_TEST_1, ...) on consecutive route points form one chain, so one
+    parking course is one task. A command without a step starts its own chain at every point: two left turns on
+    neighboring points stay two tasks.
+    """
+    chain_starts = {}
+    previous_steps = {}
+    for section in route_sections:
+        point_number = section["pointNumber"]
+        current_steps = {}
+        for command in section["commands"]:
+            _, step = split_command_step(command)
+            task = command_task(command)
+            previous = previous_steps.get(task)
+            is_next_step = (step is not None and previous is not None and previous[1] is not None
+                            and step == previous[1] + 1)
+            chain_starts[(task, point_number)] = chain_starts[(task, previous[0])] if is_next_step else point_number
+            current_steps[task] = (point_number, step)
+        previous_steps = current_steps
+    return chain_starts
+
+
+def build_task_records(log_rows, feature_names, sample_rate_hz, run_id, route_sections):
+    """Data contract v2 records: one per scoring task, holding the frames its Unity section flag marks.
+
+    feature_names are driving log features followed by task features: TASK_DERIVED_FEATURES or, for a checkpoint
+    trained before a later one was added, a leading part of it. A frame under two flags (a left turn with an emergency
+    stop) belongs to both tasks; a frame under none belongs to the transit record of its point.
+    route_sections are section_results.json sections, whose commands chain multi-step tasks.
+    """
+    first_derived_index = next((index for index, name in enumerate(feature_names) if name in TASK_DERIVED_FEATURES),
+                               len(feature_names))
+    log_feature_names = list(feature_names[:first_derived_index])
+    derived_feature_names = list(feature_names[first_derived_index:])
+    is_known_derived_prefix = (len(derived_feature_names) >= len(TASK_FEATURES)
+                               and derived_feature_names == list(TASK_DERIVED_FEATURES[:len(derived_feature_names)]))
+    if not is_known_derived_prefix:
+        raise ValueError(f"Task records need the driving log features followed by {list(TASK_DERIVED_FEATURES)} "
+                         f"or its leading part from the task one-hot on")
+    required_log_features = ["speed_kmh", *TASK_SECTION_FLAGS.values()]
+    missing_features = [name for name in required_log_features if name not in log_feature_names]
+    if missing_features:
+        raise ValueError(f"Task records need the driving log features {missing_features}")
+
+    point_records = build_section_records(log_rows, log_feature_names, sample_rate_hz, run_id)
+    route_points = {section["pointNumber"] for section in route_sections}
+    chain_starts = task_chain_starts(route_sections)
+    flag_indices = {task: log_feature_names.index(flag) for task, flag in TASK_SECTION_FLAGS.items()}
+
+    # A task is a run of consecutive frames; re-entering a point or a flag that turns on again starts a new task, so
+    # the elapsed times never skip the frames in between. The list keeps the tasks in driving order.
+    tasks = []
+    open_tasks = {}
+    frame_index = 0
+    for point_record in point_records:
+        point_number = point_record["section_id"]
+        if point_number not in route_points:
+            raise ValueError(f"{run_id}: driving log point {point_number} is not in {SECTION_RESULT_FILE}")
+        for frame in point_record["features"]:
+            active_tasks = [task for task, index in flag_indices.items() if frame[index] == 1.0]
+            for task in active_tasks or [TRANSIT_TASK]:
+                chain_key = (task, chain_starts.get((task, point_number), point_number))
+                task_frames, last_frame_index = open_tasks.get(chain_key, (None, None))
+                if task_frames is None or last_frame_index != frame_index - 1:
+                    task_frames = {"task": task, "points": [], "frames": []}
+                    tasks.append(task_frames)
+                if not task_frames["points"] or task_frames["points"][-1] != point_number:
+                    task_frames["points"].append(point_number)
+                task_frames["frames"].append(frame)
+                open_tasks[chain_key] = (task_frames, frame_index)
+            frame_index += 1
+
+    speed_index = log_feature_names.index("speed_kmh")
+    records = []
+    for task_frames in tasks:
+        frames = task_frames["frames"]
+        task_one_hot = [1.0 if name == task_frames["task"] else 0.0 for name in TASK_NAMES]
+        time_measure, time_limit_seconds = TASK_TIME_LIMITS.get(task_frames["task"], (None, None))
+        first_stop_index = next((index for index, frame in enumerate(frames)
+                                 if frame[speed_index] <= STOPPED_SPEED_KMH), None)
+        features = []
+        for index, frame in enumerate(frames):
+            elapsed = index / sample_rate_hz
+            has_stopped = first_stop_index is not None and index >= first_stop_index
+            since_first_stop = (index - first_stop_index) / sample_rate_hz if has_stopped else 0.0
+            until_first_stop = first_stop_index / sample_rate_hz if has_stopped else elapsed
+            measures = {ELAPSED_MEASURE: elapsed, SINCE_STOP_MEASURE: since_first_stop,
+                        UNTIL_STOP_MEASURE: until_first_stop}
+            time_limit_ratio = measures[time_measure] / time_limit_seconds if time_measure is not None else 0.0
+            derived_values = task_one_hot + [elapsed, since_first_stop, time_limit_ratio]
+            features.append(frame + derived_values[:len(derived_feature_names)])
+        records.append({"schema_version": TASK_SCHEMA_VERSION, "sample_rate_hz": sample_rate_hz, "run_id": run_id,
+                        "task": task_frames["task"], "points": task_frames["points"],
+                        "feature_names": list(feature_names), "features": features})
+    return records
+
+
 def write_jsonl(path, records):
     with open(path, "w", encoding="utf-8") as jsonl_file:
         for record in records:
@@ -144,7 +309,12 @@ def predict_session(session_dir, checkpoint_path, device="auto", threshold=None)
         raise ValueError(f"Session sample rate {recorded_rate_hz} Hz does not match checkpoint {schema['sample_rate_hz']} Hz")
 
     log_rows = read_driving_log(session_dir / DRIVING_LOG_FILE)
-    records = build_section_records(log_rows, schema["feature_names"], schema["sample_rate_hz"], run_id=session_dir.name)
+    if schema["schema_version"] == TASK_SCHEMA_VERSION:
+        records = build_task_records(log_rows, schema["feature_names"], schema["sample_rate_hz"], session_dir.name,
+                                     section_results["sections"])
+    else:
+        records = build_section_records(log_rows, schema["feature_names"], schema["sample_rate_hz"],
+                                        run_id=session_dir.name)
     record_path = session_dir / SECTION_RECORD_FILE
     write_jsonl(record_path, records)
 

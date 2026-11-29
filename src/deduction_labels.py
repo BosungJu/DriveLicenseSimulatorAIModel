@@ -3,8 +3,10 @@
 Input  (session folders): training_sections.jsonl (TrainingDataCollector), section_results.json (ReportManager).
 A session recorded without TrainingDataCollector is read from its driving_log.csv instead.
 An OBS 2.1 package run (runs/<id>/ with label.json and the Unity session in reports/) contributes only the sections
-of its label.json scope, under its run folder name.
-Output: one merged JSONL of data contract v1 training records with split, label_names and labels.
+of its label.json scope, under its run folder name. A supplement package keeps the same run in two places: the scope
+in derived/<id>/labels.json and the Unity session in raw/[attempt-<n>/]<id>/reports/.
+Output: one merged JSONL of training records with split, label_names and labels: data contract v1 (one record per
+route point) by default, or v2 with --unit task (one record per scoring task, see session_predict.build_task_records).
 Sessions given as train-only always get the train split and are left out of the val/test split assignment.
 
 A label is 1 when the official scorer deducted or disqualified for that category in that section, and 0 when it
@@ -19,17 +21,24 @@ from pathlib import Path
 import random
 
 if __package__:
-    from .session_predict import (DRIVING_LOG_FILE, SECTION_RESULT_FILE, build_section_records, read_driving_log,
-                                  write_jsonl)
+    from .session_predict import (DRIVING_LOG_FILE, SECTION_RESULT_FILE, TASK_DERIVED_FEATURES, build_section_records,
+                                  build_task_records, command_task, read_driving_log, write_jsonl)
 else:
-    from session_predict import (DRIVING_LOG_FILE, SECTION_RESULT_FILE, build_section_records, read_driving_log,
-                                 write_jsonl)
+    from session_predict import (DRIVING_LOG_FILE, SECTION_RESULT_FILE, TASK_DERIVED_FEATURES, build_section_records,
+                                 build_task_records, command_task, read_driving_log, write_jsonl)
 
 TRAINING_SECTION_FILE = "training_sections.jsonl"
 # OBS 2.1 package layout: <package>/runs/<run id>/{label.json, reports/<Unity session files>}.
 OBS_RUNS_DIR = "runs"
 OBS_LABEL_FILE = "label.json"
 OBS_REPORT_DIR = "reports"
+# Supplement package layout: <package>/derived/<run id>/labels.json for every accepted run, and
+# <package>/raw/<run id>/ or <package>/raw/attempt-<n>/<run id>/ with the same reports/ folder as an OBS 2.1 run.
+SUPPLEMENT_DERIVED_DIR = "derived"
+SUPPLEMENT_RAW_DIR = "raw"
+SUPPLEMENT_LABEL_FILE = "labels.json"
+# A raw run folder sits directly in raw/ or in one attempt folder below it.
+SUPPLEMENT_RAW_RUN_DEPTHS = (1, 2)
 # driving_log.csv columns before the model features (Unity DrivingFeatureColumns): time, route section and pose.
 DRIVING_LOG_METADATA_COLUMNS = ("time_s", "point_number", "heading_deg", "pos_x", "pos_z")
 # Unity TrainingDataCollector writes sample_rate_hz with "0.###", so 50.00002 Hz becomes 50.
@@ -77,6 +86,27 @@ DISQUALIFIABLE_LABELS = [label for label in LABEL_NAMES if DISQUALIFYING_REASONS
 # FinishSectionJudge deducts on entering the finish point, which completes the course before any sample is
 # recorded there. It judges the approach section's turn signal, so the label belongs to the section before it.
 APPROACH_SECTION_REASONS = frozenset({"FinishSignalMissing"})
+
+# Record units: "point" writes data contract v1 (one record per route point), "task" writes v2 (one per scoring task).
+POINT_UNIT = "point"
+TASK_UNIT = "task"
+RECORD_UNITS = (POINT_UNIT, TASK_UNIT)
+# A task record spans the whole parking course, so its course-wide time limit and parking brake check are observable.
+TASK_OBSERVABLE_REASONS = {"ParkingTimeOver": "section_time_over", "ParkingBrakeNotApplied": "parking_brake_missing"}
+TASK_LABEL_REASONS = {label: reasons + tuple(reason for reason, task_label in TASK_OBSERVABLE_REASONS.items()
+                                             if task_label == label)
+                      for label, reasons in LABEL_REASONS.items()}
+TASK_LABEL_REASONS.update({label: (reason,) for reason, label in TASK_OBSERVABLE_REASONS.items()
+                           if label not in TASK_LABEL_REASONS})
+TASK_UNOBSERVABLE_REASONS = {reason: why for reason, why in UNOBSERVABLE_REASONS.items()
+                             if reason not in TASK_OBSERVABLE_REASONS}
+TASK_LABEL_NAMES = list(TASK_LABEL_REASONS)
+TASK_REASON_LABELS = {reason: label for label, reasons in TASK_LABEL_REASONS.items() for reason in reasons}
+TASK_DISQUALIFIABLE_LABELS = [label for label in TASK_LABEL_NAMES
+                              if DISQUALIFYING_REASONS & set(TASK_LABEL_REASONS[label])]
+# Labels the scorer judges anywhere on the course. Their deduction goes to every task on its point, because a frame
+# under two tasks is in both records and the speeding is in both. Other labels go to the deduction command's task.
+COURSE_WIDE_LABELS = frozenset({"over_speed", "vehicle_device_error"})
 
 
 def collect_section_labels(section_results):
@@ -148,28 +178,193 @@ def read_session_sections(session_dir, section_results, run_id):
         raise ValueError(f"{run_id}: {error}") from error
 
 
+def find_obs_label_path(run_dir):
+    """Returns the file holding an OBS run's scope, or None when the folder is not an OBS run.
+
+    An OBS 2.1 run keeps label.json in its own folder. A raw run folder of a supplement package has its scope in
+    derived/<run id>/labels.json of the package that holds the raw/ folder.
+    """
+    run_dir = Path(run_dir)
+    label_path = run_dir / OBS_LABEL_FILE
+    if label_path.is_file():
+        return label_path
+
+    for depth in SUPPLEMENT_RAW_RUN_DEPTHS:
+        if len(run_dir.parents) < depth:
+            break
+        raw_dir = run_dir.parents[depth - 1]
+        if raw_dir.name != SUPPLEMENT_RAW_DIR:
+            continue
+        supplement_label_path = raw_dir.parent / SUPPLEMENT_DERIVED_DIR / run_dir.name / SUPPLEMENT_LABEL_FILE
+        if supplement_label_path.is_file():
+            return supplement_label_path
+    return None
+
+
 def is_obs_run_dir(path):
-    """An OBS 2.1 package run keeps its Unity session in reports/ and its target route scope in label.json."""
-    return (path / OBS_LABEL_FILE).is_file() and is_session_dir(path / OBS_REPORT_DIR)
+    """An OBS run keeps its Unity session in reports/ and has a scope file (see find_obs_label_path)."""
+    return find_obs_label_path(path) is not None and is_session_dir(path / OBS_REPORT_DIR)
 
 
 def read_obs_scope_points(run_dir):
-    """Returns the route points of an OBS run's label.json scope [start, end); the end point is only the exit.
+    """Returns the route points of an OBS run's scope [start, end); the end point is only the exit.
 
     The run drives from the course start to reach the scope, so the sections before it repeat nearly the same
     automated driving in every run and are not its labeled task.
     """
-    label = json.loads((run_dir / OBS_LABEL_FILE).read_text(encoding="utf-8-sig"))
+    label_path = find_obs_label_path(run_dir)
+    label = json.loads(label_path.read_text(encoding="utf-8-sig"))
     scope = label.get("scope")
     is_valid_scope = (isinstance(scope, list) and len(scope) == 2
                       and all(isinstance(point, int) and not isinstance(point, bool) for point in scope)
                       and scope[0] < scope[1])
     if not is_valid_scope:
-        raise ValueError(f"{run_dir.name}: {OBS_LABEL_FILE} scope must be [start, end) route points, got {scope!r}")
+        raise ValueError(f"{run_dir.name}: {label_path.name} scope must be [start, end) route points, got {scope!r}")
     return set(range(scope[0], scope[1]))
 
 
-def label_session(session_dir):
+def find_supplement_run_dirs(package_dir):
+    """Returns the raw run folder of every derived/<run id>/labels.json of a supplement package, in run id order.
+
+    derived/ lists the accepted runs only, while raw/ may also keep rejected or interrupted runs. An accepted run
+    without exactly one raw session fails instead of silently shrinking the dataset.
+    """
+    derived_dir = package_dir / SUPPLEMENT_DERIVED_DIR
+    raw_dir = package_dir / SUPPLEMENT_RAW_DIR
+    if not derived_dir.is_dir() or not raw_dir.is_dir():
+        return []
+
+    run_dirs = []
+    for label_path in sorted(derived_dir.glob(f"*/{SUPPLEMENT_LABEL_FILE}")):
+        run_id = label_path.parent.name
+        candidates = [raw_dir / run_id] + sorted(attempt_dir / run_id for attempt_dir in raw_dir.iterdir()
+                                                 if attempt_dir.is_dir())
+        matching_runs = [candidate for candidate in candidates if is_obs_run_dir(candidate)]
+        if len(matching_runs) != 1:
+            raise ValueError(f"{run_id}: expected one raw session with {OBS_REPORT_DIR}/ under {raw_dir}, "
+                             f"found {len(matching_runs)}")
+        run_dirs.append(matching_runs[0])
+    return run_dirs
+
+
+def read_session_tasks(session_dir, section_results, run_id):
+    """Returns the unlabeled v2 task records of one session, built from its driving_log.csv.
+
+    Unity's training_sections.jsonl is split by route point, so task records always come from the driving log.
+    """
+    log_rows = read_driving_log(session_dir / DRIVING_LOG_FILE)
+    if not log_rows:
+        raise ValueError(f"{run_id}: {DRIVING_LOG_FILE} has no samples")
+
+    log_feature_names = [name for name in log_rows[0] if name not in DRIVING_LOG_METADATA_COLUMNS]
+    sample_rate_hz = round(section_results["sampleRateHz"], SAMPLE_RATE_DECIMALS)
+    try:
+        return build_task_records(log_rows, log_feature_names + list(TASK_DERIVED_FEATURES), sample_rate_hz, run_id,
+                                  section_results["sections"])
+    except ValueError as error:
+        raise ValueError(f"{run_id}: {error}") from error
+
+
+def collect_task_labels(section_results, task_records, scope_points=None):
+    """Maps each task record to the labels of its official deductions.
+
+    A course-wide label goes to every task on the deduction's point; any other label goes to the task of the
+    deduction's command on that point (the finish signal to the approach task on the point before the finish).
+    Returns the label set per record, the route index of each point, the route index of the first disqualification
+    (None without one), and the number of positive deductions in scope that no record holds.
+    """
+    route_points = [section["pointNumber"] for section in section_results["sections"]]
+    if len(set(route_points)) != len(route_points):
+        raise ValueError("section_results.json has duplicate route point numbers")
+
+    route_indices = {point_number: index for index, point_number in enumerate(route_points)}
+    record_labels = [set() for _ in task_records]
+    disqualified_index = None
+    unrecorded_positive_deductions = 0
+    for deduction in section_results["deductions"]:
+        reason = deduction["reason"]
+        if reason not in TASK_REASON_LABELS and reason not in TASK_UNOBSERVABLE_REASONS:
+            raise ValueError(f"Unknown deduction reason {reason!r}; add it to deduction_labels.py")
+
+        point_number = deduction["pointNumber"]
+        if point_number not in route_indices:
+            raise ValueError(f"Deduction {reason} refers to point {point_number}, which is not a route section")
+
+        route_index = route_indices[point_number]
+        if deduction["isDisqualification"] and (disqualified_index is None or route_index < disqualified_index):
+            disqualified_index = route_index
+
+        label = TASK_REASON_LABELS.get(reason)
+        if label is None:
+            continue
+
+        if reason in APPROACH_SECTION_REASONS:
+            if route_index == 0:
+                raise ValueError(f"Deduction {reason} at the first route point has no approach section")
+            point_number = route_points[route_index - 1]
+
+        if label in COURSE_WIDE_LABELS:
+            target_indices = [index for index, record in enumerate(task_records) if point_number in record["points"]]
+        else:
+            task = command_task(deduction["command"])
+            target_indices = [index for index, record in enumerate(task_records)
+                              if record["task"] == task and point_number in record["points"]]
+            # Only a re-entered point gives one task several records there; deductions carry no time to pick one.
+            if len(target_indices) > 1:
+                raise ValueError(f"Deduction {reason} at point {point_number} matches {len(target_indices)} task "
+                                 f"records of {task}; the point was driven more than once")
+
+        is_in_scope = scope_points is None or point_number in scope_points
+        if not target_indices and is_in_scope:
+            unrecorded_positive_deductions += 1
+        for index in target_indices:
+            record_labels[index].add(label)
+    return record_labels, route_indices, disqualified_index, unrecorded_positive_deductions
+
+
+def label_task_session(session_dir):
+    """label_session for data contract v2: labels the task records of one session or OBS package run folder.
+
+    An OBS run keeps the tasks that start in its scope. From the first disqualification on, a task reaching that
+    point lists the 0s of TASK_DISQUALIFIABLE_LABELS in unjudged_labels.
+    Returns the labeled records, the number of tasks with unjudged labels, and the number of positive deductions
+    no task record holds.
+    """
+    session_dir = Path(session_dir)
+    run_id = session_dir.name
+    scope_points = None
+    if is_obs_run_dir(session_dir):
+        scope_points = read_obs_scope_points(session_dir)
+        session_dir = session_dir / OBS_REPORT_DIR
+
+    section_results = json.loads((session_dir / SECTION_RESULT_FILE).read_text(encoding="utf-8-sig"))
+    task_records = read_session_tasks(session_dir, section_results, run_id)
+    # Scope first, so a deduction whose task starts before the scope counts as unrecorded instead of vanishing.
+    if scope_points is not None:
+        task_records = [record for record in task_records if record["points"][0] in scope_points]
+    record_labels, route_indices, disqualified_index, unrecorded_positive_deductions = collect_task_labels(
+        section_results, task_records, scope_points)
+
+    labeled_records = []
+    masked_after_disqualification = 0
+    for record, task_labels in zip(task_records, record_labels):
+        labeled_record = dict(record, label_names=list(TASK_LABEL_NAMES),
+                              labels=[int(name in task_labels) for name in TASK_LABEL_NAMES])
+        reaches_disqualification = (disqualified_index is not None
+                                    and max(route_indices[point] for point in record["points"]) >= disqualified_index)
+        if reaches_disqualification:
+            unjudged_labels = [label for label in TASK_DISQUALIFIABLE_LABELS if label not in task_labels]
+            if unjudged_labels:
+                labeled_record["unjudged_labels"] = unjudged_labels
+                masked_after_disqualification += 1
+        labeled_records.append(labeled_record)
+
+    if scope_points is not None and not labeled_records:
+        raise ValueError(f"{run_id}: no recorded task starts in its {OBS_LABEL_FILE} scope {sorted(scope_points)}")
+    return labeled_records, masked_after_disqualification, unrecorded_positive_deductions
+
+
+def label_session(session_dir, unit=POINT_UNIT):
     """Adds label_names/labels to the training sections of one session folder or OBS package run folder.
 
     From the first disqualified section on, the 0s of DISQUALIFIABLE_LABELS are listed in unjudged_labels, so
@@ -177,7 +372,13 @@ def label_session(session_dir):
     of its scope, labeled from the deductions of the whole run.
     Returns the labeled records, the number of sections with unjudged labels, and the number of sections with a
     positive label but no training record (Unity skips sections with missing or uneven samples).
+    unit TASK_UNIT labels v2 task records instead (label_task_session).
     """
+    if unit == TASK_UNIT:
+        return label_task_session(session_dir)
+    if unit != POINT_UNIT:
+        raise ValueError(f"unit must be one of {RECORD_UNITS}")
+
     session_dir = Path(session_dir)
     run_id = session_dir.name
     scope_points = None
@@ -272,8 +473,9 @@ def is_labelable_dir(path):
 
 
 def find_session_dirs(paths):
-    """Accepts session or OBS run folders, folders (such as AIReport) whose direct subfolders are sessions, and
-    OBS package folders whose runs/ subfolders are runs. A folder found more than once is returned once."""
+    """Accepts session or OBS run folders, folders (such as AIReport) whose direct subfolders are sessions, OBS
+    package folders whose runs/ subfolders are runs, and supplement package folders with derived/ and raw/.
+    A folder found more than once is returned once."""
     session_dirs = []
     for path in map(Path, paths):
         # An OBS run's reports/ folder is a plain session; label it as its run so the scope and run_id apply.
@@ -289,10 +491,12 @@ def find_session_dirs(paths):
             if parent.is_dir():
                 child_sessions.extend(sorted(child for child in parent.iterdir()
                                              if child.is_dir() and is_labelable_dir(child)))
+        child_sessions.extend(find_supplement_run_dirs(path))
         if not child_sessions:
             raise FileNotFoundError(f"No session ({SECTION_RESULT_FILE} with {TRAINING_SECTION_FILE} or "
                                     f"{DRIVING_LOG_FILE}, or an OBS run with {OBS_LABEL_FILE}) in {path}, "
-                                    f"its direct subfolders or its {OBS_RUNS_DIR} subfolders")
+                                    f"its direct subfolders, its {OBS_RUNS_DIR} subfolders or its "
+                                    f"{SUPPLEMENT_DERIVED_DIR}/{SUPPLEMENT_LABEL_FILE} runs")
         session_dirs.extend(child_sessions)
 
     unique_session_dirs = {}
@@ -301,13 +505,13 @@ def find_session_dirs(paths):
     return list(unique_session_dirs.values())
 
 
-def label_sessions(session_dirs):
+def label_sessions(session_dirs, unit=POINT_UNIT):
     """Returns the labeled records of the sessions and the summed unjudged / unrecorded positive section counts."""
     labeled_records = []
     masked_after_disqualification = 0
     unrecorded_positive_sections = 0
     for session_dir in session_dirs:
-        session_records, session_masked, session_unrecorded = label_session(session_dir)
+        session_records, session_masked, session_unrecorded = label_session(session_dir, unit)
         labeled_records.extend(session_records)
         masked_after_disqualification += session_masked
         unrecorded_positive_sections += session_unrecorded
@@ -326,21 +530,23 @@ def find_shared_split_groups(split_records, train_only_records):
     return shared_groups
 
 
-def count_positives(records):
+def count_positives(records, label_names=LABEL_NAMES):
     positives = {}
     for record in records:
-        split_positives = positives.setdefault(record["split"], dict.fromkeys(LABEL_NAMES, 0))
-        for name, value in zip(LABEL_NAMES, record["labels"]):
+        split_positives = positives.setdefault(record["split"], dict.fromkeys(label_names, 0))
+        for name, value in zip(label_names, record["labels"]):
             split_positives[name] += value
     return positives
 
 
 def build_dataset(paths, output, val_ratio=DEFAULT_VAL_RATIO, test_ratio=DEFAULT_TEST_RATIO,
-                  seed=DEFAULT_SPLIT_SEED, train_only_paths=()):
+                  seed=DEFAULT_SPLIT_SEED, train_only_paths=(), unit=POINT_UNIT):
     """Labels the sessions of paths into train/val(/test) and those of train_only_paths into train only.
 
     Train-only sessions are for sources without independent evaluation data, such as automated runs of one
     controller, so val/test keep measuring the split sessions. They do not change the split of the other sessions.
+    The split groups are runs or drivers in both units, so the same sessions get the same split as point or task
+    records.
     """
     session_dirs = find_session_dirs(paths)
     train_only_dirs = find_session_dirs(train_only_paths) if train_only_paths else []
@@ -348,8 +554,8 @@ def build_dataset(paths, output, val_ratio=DEFAULT_VAL_RATIO, test_ratio=DEFAULT
     if overlapping_dirs:
         raise ValueError(f"Sessions given both for splitting and as train-only: {sorted(map(str, overlapping_dirs))}")
 
-    labeled_records, masked_after_disqualification, unrecorded_positive_sections = label_sessions(session_dirs)
-    train_only_records, train_only_masked, train_only_unrecorded = label_sessions(train_only_dirs)
+    labeled_records, masked_after_disqualification, unrecorded_positive_sections = label_sessions(session_dirs, unit)
+    train_only_records, train_only_masked, train_only_unrecorded = label_sessions(train_only_dirs, unit)
     if not labeled_records:
         raise ValueError("No labeled training sections were produced")
 
@@ -363,16 +569,19 @@ def build_dataset(paths, output, val_ratio=DEFAULT_VAL_RATIO, test_ratio=DEFAULT
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     write_jsonl(output, split_records)
+    label_names = TASK_LABEL_NAMES if unit == TASK_UNIT else LABEL_NAMES
     return {
         "output": str(output),
+        "unit": unit,
         "session_count": len(session_dirs) + len(train_only_dirs),
         "train_only_session_count": len(train_only_dirs),
         "section_count": len(split_records),
         "train_only_section_count": len(train_only_records),
         "masked_after_disqualification": masked_after_disqualification + train_only_masked,
+        # Point unit: positive sections without a record; task unit: positive deductions without a task record.
         "unrecorded_positive_sections": unrecorded_positive_sections + train_only_unrecorded,
-        "label_names": LABEL_NAMES,
-        "positives_by_split": count_positives(split_records),
+        "label_names": label_names,
+        "positives_by_split": count_positives(split_records, label_names),
     }
 
 
@@ -386,13 +595,16 @@ def parse_args(argv=None):
     parser.add_argument("--train-only", nargs="+", action="extend", default=[], metavar="PATH",
                         help="Session/OBS folders always put in train, e.g. automated runs without independent "
                              "val/test data")
+    parser.add_argument("--unit", choices=RECORD_UNITS, default=POINT_UNIT,
+                        help="Record unit: point (data contract v1, one record per route point) or task "
+                             "(v2, one record per scoring task with task time features)")
     return parser.parse_args(argv)
 
 
 def main(argv=None):
     args = parse_args(argv)
     summary = build_dataset(args.sessions, args.output, args.val_ratio, args.test_ratio, args.seed,
-                            train_only_paths=args.train_only)
+                            train_only_paths=args.train_only, unit=args.unit)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 
 

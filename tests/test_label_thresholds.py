@@ -8,7 +8,8 @@ import unittest
 
 import torch
 
-from src.baseline import DEFAULT_LABEL_THRESHOLD, LSTMBaseline, select_label_thresholds, train
+from src.baseline import (DEFAULT_LABEL_THRESHOLD, MAX_TUNED_LABEL_THRESHOLD, MIN_TUNED_LABEL_THRESHOLD, LSTMBaseline,
+                          select_label_thresholds, train)
 from src.session_predict import summarize_prediction
 
 
@@ -25,41 +26,92 @@ class SelectLabelThresholdsTests(unittest.TestCase):
 
     #region Normal Cases
 
-    def test_Select_SeparableLabel_CutsHalfwayBelowLowestPositive(self):
-        threshold = self.select([0.9, 0.7, 0.3, 0.1], [1, 1, 0, 0])
+    def test_Select_LowProbabilityPositives_CutsHalfwayBelowLowestPositive(self):
+        threshold = self.select([0.3, 0.25, 0.2, 0.05, 0.04], [1, 1, 1, 0, 0])
 
-        self.assertAlmostEqual(threshold, 0.5)
-
-    def test_Select_LowProbabilityPositives_LowersThresholdBelowHalf(self):
-        threshold = self.select([0.3, 0.25, 0.05, 0.04], [1, 1, 0, 0])
-
-        self.assertAlmostEqual(threshold, 0.15)
+        self.assertAlmostEqual(threshold, 0.125)
 
     def test_Select_OverlappingLabel_MaximizesF1(self):
-        # F1 by lowest flagged probability: 0.9 -> 0.67, 0.7 -> 0.5, 0.6 -> 0.8, 0.5 -> 0.67, 0.1 -> 0.57.
-        threshold = self.select([0.9, 0.7, 0.6, 0.5, 0.1], [1, 0, 1, 0, 0])
+        # F1 by lowest flagged probability: 0.9 -> 0.5, 0.7 -> 0.4, 0.6 -> 0.67, 0.55 -> 0.86, 0.5 -> 0.75,
+        # 0.1 -> 0.67; the default 0.5 flags down to 0.5 (0.75).
+        threshold = self.select([0.9, 0.7, 0.6, 0.55, 0.5, 0.1], [1, 0, 1, 1, 0, 0])
 
-        self.assertAlmostEqual(threshold, 0.55)
+        self.assertAlmostEqual(threshold, 0.525)
 
     #endregion
 
     #region Boundary Cases
 
     def test_Select_NoPositiveOnlyPositivesOrUnjudged_KeepsDefault(self):
-        self.assertEqual(self.select([0.9, 0.1], [0, 0]), DEFAULT_LABEL_THRESHOLD)
-        self.assertEqual(self.select([0.9, 0.1], [1, 1]), DEFAULT_LABEL_THRESHOLD)
-        self.assertEqual(self.select([0.9, 0.1], [1, 0], judged=[1, 0]), DEFAULT_LABEL_THRESHOLD)
+        self.assertEqual(self.select([0.3, 0.2, 0.1], [0, 0, 0]), DEFAULT_LABEL_THRESHOLD)
+        self.assertEqual(self.select([0.3, 0.2, 0.1], [1, 1, 1]), DEFAULT_LABEL_THRESHOLD)
+        self.assertEqual(self.select([0.3, 0.25, 0.2, 0.05], [1, 1, 1, 0], judged=[1, 1, 1, 0]),
+                         DEFAULT_LABEL_THRESHOLD)
+
+    def test_Select_FewerPositivesThanMinimum_KeepsDefault(self):
+        # Three positives would cut at 0.125 (see the first normal case); two decide the cut by too few samples.
+        threshold = self.select([0.3, 0.25, 0.05, 0.04], [1, 1, 0, 0])
+
+        self.assertEqual(threshold, DEFAULT_LABEL_THRESHOLD)
 
     def test_Select_UnjudgedEntries_AreIgnored(self):
-        # The unjudged 0.95 negative would otherwise force a cut above it.
-        threshold = self.select([0.95, 0.6, 0.2], [0, 1, 0], judged=[0, 1, 1])
+        # Judged, the 0.38 negative would move the cut up to 0.39, between it and the lowest positive.
+        threshold = self.select([0.45, 0.42, 0.4, 0.38, 0.1], [1, 1, 1, 0, 0], judged=[1, 1, 1, 0, 1])
 
-        self.assertAlmostEqual(threshold, 0.4)
+        self.assertAlmostEqual(threshold, 0.25)
 
     def test_Select_LowestProbabilityIsBestCut_UsesItWithoutMidpoint(self):
-        threshold = self.select([0.6, 0.2], [0, 1])
+        threshold = self.select([0.6, 0.3, 0.25, 0.2], [0, 1, 1, 1])
 
         self.assertAlmostEqual(threshold, 0.2)
+
+    def test_Select_CandidateNoBetterThanDefault_KeepsDefault(self):
+        # Cutting at 0.45 is as good as the default 0.5, so the default stays.
+        threshold = self.select([0.9, 0.8, 0.7, 0.2, 0.1], [1, 1, 1, 0, 0])
+
+        self.assertEqual(threshold, DEFAULT_LABEL_THRESHOLD)
+
+    def test_Select_MidpointBelowMinimum_ClampsToMinimum(self):
+        # The midpoint 0.07 below the lowest positive 0.12 is raised to the minimum, which flags the same sections.
+        threshold = self.select([0.3, 0.25, 0.12, 0.02, 0.01], [1, 1, 1, 0, 0])
+
+        self.assertAlmostEqual(threshold, MIN_TUNED_LABEL_THRESHOLD)
+
+    def test_Select_PositivesOnlyBelowMinimum_KeepsDefault(self):
+        # Flagging any positive needs a cut below the minimum, so no candidate is allowed.
+        threshold = self.select([0.05, 0.04, 0.03, 0.01, 0.001], [1, 1, 1, 0, 0])
+
+        self.assertEqual(threshold, DEFAULT_LABEL_THRESHOLD)
+
+    def test_Select_SeparationOnlyAboveMaximum_KeepsDefault(self):
+        # Leaving out the 0.95 negative needs a cut above the maximum; the allowed cut 0.575 only ties the default.
+        threshold = self.select([0.99, 0.98, 0.97, 0.95, 0.2], [1, 1, 1, 0, 0])
+
+        self.assertEqual(threshold, DEFAULT_LABEL_THRESHOLD)
+
+    def test_Select_MidpointRoundsOntoLowerProbability_UsesCandidate(self):
+        # The positives sit one float32 step above the 0.75 negative; their midpoint rounds to 0.75 in float32 and
+        # would flag the negative too, so the cut falls back to the lowest positive itself.
+        positive = torch.nextafter(torch.tensor(0.75), torch.tensor(1.0)).item()
+
+        threshold = self.select([positive, positive, positive, 0.75, 0.2], [1, 1, 1, 0, 0])
+
+        self.assertEqual(threshold, positive)
+
+    def test_Select_NegativeAtFloat32Maximum_DoesNotCutAboveMaximum(self):
+        # float32(0.9) is just below the Python 0.9; leaving that negative out needs a cut above the maximum.
+        maximum = torch.tensor(MAX_TUNED_LABEL_THRESHOLD).item()
+        positive = torch.nextafter(torch.tensor(maximum), torch.tensor(1.0)).item()
+
+        threshold = self.select([positive, positive, positive, maximum, 0.2], [1, 1, 1, 0, 0])
+
+        self.assertEqual(threshold, DEFAULT_LABEL_THRESHOLD)
+
+    def test_Select_MidpointAboveMaximum_ClampsToMaximum(self):
+        # The 0.85 negative is above the default; leaving it out needs a cut in (0.85, 0.97], clamped to 0.9.
+        threshold = self.select([0.99, 0.98, 0.97, 0.85, 0.2], [1, 1, 1, 0, 0])
+
+        self.assertAlmostEqual(threshold, MAX_TUNED_LABEL_THRESHOLD)
 
     #endregion
 
